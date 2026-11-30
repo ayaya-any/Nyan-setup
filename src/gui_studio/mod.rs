@@ -10,7 +10,8 @@ use crate::package::{
     build_installer_package, collect_source_files, format_bytes, BuildProgressEvent, PackageConfig,
     PrereqAction, PrereqCondition,
 };
-use crate::win32_ops::create_demo_app_directory;
+use crate::win32_ops::{create_demo_app_directory, evaluate_prereq_condition};
+use std::cell::RefCell;
 use std::env;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -23,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_USER};
 pub(crate) const WM_APP_BUILD_EVENT: u32 = WM_USER + 101;
 pub(crate) const TIMER_ANIM: usize = 1;
 pub(crate) const TIMER_CARET: usize = 2;
+pub(crate) const TIMER_DEBOUNCE: usize = 3;
 
 pub const WIN_WIDTH_DIP: f32 = 940.0;
 pub const WIN_HEIGHT_DIP: f32 = 640.0;
@@ -67,6 +69,8 @@ pub enum PrereqDropdown {
     ElevateMode,
 }
 
+pub(crate) type WrappedLogsCache = (usize, i32, Vec<(String, String)>);
+
 pub struct StudioWindowState {
     pub hwnd: HWND,
     pub renderer: D2DRenderer,
@@ -89,6 +93,8 @@ pub struct StudioWindowState {
     pub installer_icon_input: String,
     pub services_input: String,
     pub selected_prereq_idx: usize,
+    pub prereq_scroll_offset: usize,
+    pub prereq_local_status: Vec<bool>,
 
     // Scanned source directory preview
     pub scanned_files: Vec<(String, u64)>,
@@ -102,6 +108,7 @@ pub struct StudioWindowState {
     pub build_target_progress: f32,
     pub build_status_text: String,
     pub build_logs: Vec<String>,
+    pub(crate) wrapped_build_logs_cache: RefCell<WrappedLogsCache>,
     pub last_built_exe: Option<PathBuf>,
     pub last_built_size: u64,
     pub build_rx: Option<Receiver<BuildProgressEvent>>,
@@ -133,6 +140,8 @@ impl StudioWindowState {
             installer_icon_input: String::new(),
             services_input: String::new(),
             selected_prereq_idx: 0,
+            prereq_scroll_offset: 0,
+            prereq_local_status: Vec::new(),
             scanned_files: Vec::new(),
             scanned_total_bytes: 0,
             file_scroll_offset: 0,
@@ -142,9 +151,10 @@ impl StudioWindowState {
             build_target_progress: 0.0,
             build_status_text: "就绪：点击右下角“开始构建安装包”合成单文件静态 CRT 安装程序".to_string(),
             build_logs: vec![
-                "[系统] Nyan Setup Studio 已就绪 (Direct2D 硬件加速 + 静态 CRT)".to_string(),
+                "[系统] Nyan Setup Studio 已就绪 (Direct2D + DirectWrite / 静态 CRT)".to_string(),
                 "[提示] 已自动加载演示应用源目录，可直接点击右下角按钮构建测试。".to_string(),
             ],
+            wrapped_build_logs_cache: RefCell::new((0, 0, Vec::new())),
             last_built_exe: None,
             last_built_size: 0,
             build_rx: None,
@@ -157,7 +167,38 @@ impl StudioWindowState {
             }
         }
         state.rescan_source_dir();
+        state.refresh_prereq_statuses();
         state
+    }
+
+    pub fn refresh_prereq_statuses(&mut self) {
+        self.prereq_local_status = self
+            .config
+            .prerequisites
+            .iter()
+            .map(|r| evaluate_prereq_condition(&r.condition, None))
+            .collect();
+    }
+
+    pub fn schedule_source_rescan(&self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_DEBOUNCE, 300, None);
+            }
+        }
+    }
+
+    pub fn update_ime_position(&self) {
+        if self.focused_field == FocusedField::None {
+            return;
+        }
+        if let (Some(rect), Some(val)) = (
+            self.field_rect(self.focused_field),
+            self.field_value_ref(self.focused_field),
+        ) {
+            self.renderer
+                .update_ime_position(self.hwnd, rect, val, self.text_input.caret_pos);
+        }
     }
 
     pub fn rescan_source_dir(&mut self) {
@@ -477,14 +518,12 @@ impl StudioWindowState {
         } else {
             Some(self.installer_icon_input.trim().to_string())
         };
-        if !self.services_input.trim().is_empty() {
-            cfg.services = self
-                .services_input
-                .split([',', ';'])
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
+        cfg.services = self
+            .services_input
+            .split([',', ';'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         let hwnd_raw = self.hwnd.0 as isize;
 
         let (tx, rx) = mpsc::channel();

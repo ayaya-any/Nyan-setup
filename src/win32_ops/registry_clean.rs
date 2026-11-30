@@ -1,18 +1,187 @@
-use super::shell::to_wide;
+use super::shell::{get_known_folder_path, to_wide};
 use crate::package::UninstallReceipt;
 use std::path::Path;
 use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW,
-    RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE,
-    KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    RegCloseKey, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW,
+    RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+    KEY_WOW64_32KEY, KEY_WOW64_64KEY, KEY_WRITE,
 };
 
 pub(crate) fn bytes_to_u16_vec(bytes: &[u8]) -> Vec<u16> {
     bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .collect()
+}
+
+/// Decode a UTF-16LE registry byte slice into a Rust `String`, stopping at the first NUL terminator.
+pub(crate) fn decode_reg_utf16(bytes: &[u8]) -> String {
+    let u16s = bytes_to_u16_vec(bytes);
+    let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+    String::from_utf16_lossy(&u16s[..end])
+}
+
+/// Check if `haystack_lower` contains `path_lower` at a path boundary (so `c:\app` won't match `c:\appdata`).
+pub(crate) fn contains_path_with_boundary(haystack_lower: &str, path_lower: &str) -> bool {
+    if path_lower.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(path_lower) {
+        let pos = start + rel;
+        let end = pos + path_lower.len();
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len()
+            || matches!(
+                bytes[end],
+                b'\\' | b'/' | b'"' | b'\'' | b' ' | b';' | b',' | b')' | b'%' | b'.' | b'\0'
+            );
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Common runtime/tool executable names that must never be deleted globally by bare basename alone.
+fn is_generic_exe_basename(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "app.exe"
+            | "main.exe"
+            | "setup.exe"
+            | "install.exe"
+            | "installer.exe"
+            | "uninstall.exe"
+            | "unins000.exe"
+            | "updater.exe"
+            | "update.exe"
+            | "helper.exe"
+            | "launcher.exe"
+            | "service.exe"
+            | "worker.exe"
+            | "python.exe"
+            | "pythonw.exe"
+            | "node.exe"
+            | "java.exe"
+            | "javaw.exe"
+            | "ffmpeg.exe"
+            | "ffprobe.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "curl.exe"
+            | "git.exe"
+            | "crashpad_handler.exe"
+            | "nssm.exe"
+    )
+}
+
+fn is_protected_software_key(name_lower: &str) -> bool {
+    name_lower.len() < 3
+        || matches!(
+            name_lower,
+            "microsoft"
+                | "windows"
+                | "windows nt"
+                | "classes"
+                | "policies"
+                | "clients"
+                | "registeredapplications"
+                | "wow6432node"
+                | "app"
+                | "tools"
+                | "test"
+                | "system"
+        )
+}
+
+fn query_default_or_path_value(hkey: HKEY, val_name: Option<&str>) -> Option<String> {
+    let name_w = val_name.map(to_wide);
+    let name_ptr = name_w
+        .as_ref()
+        .map(|w| PCWSTR(w.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+    let mut buf = vec![0u8; 1024];
+    let mut len = buf.len() as u32;
+    let mut status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_ptr,
+            None,
+            None,
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    };
+    if status == ERROR_MORE_DATA && len > 0 && len <= 1024 * 1024 {
+        buf.resize(len as usize, 0);
+        status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_ptr,
+                None,
+                None,
+                Some(buf.as_mut_ptr()),
+                Some(&mut len),
+            )
+        };
+    }
+    if status.is_ok() && len >= 2 {
+        let s = decode_reg_utf16(&buf[..(len as usize).min(buf.len())]);
+        if !s.trim().is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn key_references_install_dir(root: HKEY, key_path: &str, install_dir_norm: &str) -> bool {
+    if install_dir_norm.is_empty() {
+        return false;
+    }
+    let key_w = to_wide(key_path);
+    let mut hkey = HKEY::default();
+    if unsafe { RegOpenKeyExW(root, PCWSTR(key_w.as_ptr()), 0, KEY_READ, &mut hkey) }.is_err() {
+        return false;
+    }
+    let mut matched = false;
+    for val in [None, Some("Path")] {
+        if let Some(s) = query_default_or_path_value(hkey, val) {
+            let norm = s.replace('/', "\\").to_lowercase();
+            if contains_path_with_boundary(&norm, install_dir_norm) {
+                matched = true;
+                break;
+            }
+        }
+    }
+    if !matched {
+        let cmd_sub_w = to_wide("shell\\open\\command");
+        let mut h_cmd = HKEY::default();
+        if unsafe { RegOpenKeyExW(hkey, PCWSTR(cmd_sub_w.as_ptr()), 0, KEY_READ, &mut h_cmd) }
+            .is_ok()
+        {
+            if let Some(s) = query_default_or_path_value(h_cmd, None) {
+                let norm = s.replace('/', "\\").to_lowercase();
+                if contains_path_with_boundary(&norm, install_dir_norm) {
+                    matched = true;
+                }
+            }
+            unsafe {
+                let _ = RegCloseKey(h_cmd);
+            }
+        }
+    }
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    matched
 }
 
 fn clean_matching_values_in_key(
@@ -37,14 +206,14 @@ fn clean_matching_values_in_key(
 
     let mut to_delete = Vec::new();
     let mut index = 0u32;
+    let mut name_buf = vec![0u16; 1024];
+    let mut data_buf = vec![0u8; 4096];
     loop {
-        let mut name_buf = vec![0u16; 1024];
         let mut name_len = name_buf.len() as u32;
         let mut val_type = 0u32;
-        let mut data_buf = vec![0u8; 4096];
         let mut data_len = data_buf.len() as u32;
 
-        let status = unsafe {
+        let mut status = unsafe {
             RegEnumValueW(
                 hkey,
                 index,
@@ -57,12 +226,41 @@ fn clean_matching_values_in_key(
             )
         };
 
-        if status.is_err() {
-            break;
+        if status == ERROR_MORE_DATA {
+            if (name_len as usize) >= name_buf.len() && name_buf.len() < 16384 {
+                name_buf.resize(16384, 0);
+            }
+            if (data_len as usize) > data_buf.len() && data_len <= 16 * 1024 * 1024 {
+                data_buf.resize(data_len as usize, 0);
+            }
+            name_len = name_buf.len() as u32;
+            data_len = data_buf.len() as u32;
+            status = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    index,
+                    PWSTR(name_buf.as_mut_ptr()),
+                    &mut name_len,
+                    None,
+                    Some(&mut val_type),
+                    Some(data_buf.as_mut_ptr()),
+                    Some(&mut data_len),
+                )
+            };
         }
 
-        let name_str = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-        let data_slice = &data_buf[..data_len as usize];
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status.is_err() {
+            // Skip unexpectedly oversized/unreadable single entries instead of aborting the whole key scan.
+            index += 1;
+            continue;
+        }
+
+        let name_str =
+            String::from_utf16_lossy(&name_buf[..(name_len as usize).min(name_buf.len())]);
+        let data_slice = &data_buf[..(data_len as usize).min(data_buf.len())];
 
         if matcher(&name_str, data_slice) {
             to_delete.push(name_str);
@@ -71,11 +269,13 @@ fn clean_matching_values_in_key(
         index += 1;
     }
 
-    let count = to_delete.len();
+    let mut count = 0usize;
     for del_name in to_delete {
         let del_w = to_wide(&del_name);
         unsafe {
-            let _ = RegDeleteValueW(hkey, PCWSTR(del_w.as_ptr()));
+            if RegDeleteValueW(hkey, PCWSTR(del_w.as_ptr())).is_ok() {
+                count += 1;
+            }
         }
     }
 
@@ -247,7 +447,20 @@ pub(crate) fn clean_audio_policy_config(install_dir_norm: &str, exe_names: &[Str
     if install_dir_norm.is_empty() && exe_names.is_empty() {
         return 0;
     }
-    let base_path = "Software\\Microsoft\\Internet Explorer\\LowRegistry\\Audio\\PolicyConfig\\PropertyStore";
+    // Device paths inside Audio PolicyConfig look like `\Device\HarddiskVolume1\Users\...\App\Foo.exe`.
+    // Strip the drive letter prefix (`c:`) from `install_dir_norm` so volume-relative matching works too.
+    let dir_without_drive = install_dir_norm
+        .find(':')
+        .map(|pos| &install_dir_norm[pos + 1..])
+        .unwrap_or(install_dir_norm);
+    let safe_exe_names: Vec<&str> = exe_names
+        .iter()
+        .map(String::as_str)
+        .filter(|e| !is_generic_exe_basename(e))
+        .collect();
+
+    let base_path =
+        "Software\\Microsoft\\Internet Explorer\\LowRegistry\\Audio\\PolicyConfig\\PropertyStore";
     let base_w = to_wide(base_path);
     let mut h_base = HKEY::default();
     unsafe {
@@ -266,6 +479,7 @@ pub(crate) fn clean_audio_policy_config(install_dir_norm: &str, exe_names: &[Str
 
     let mut to_delete = Vec::new();
     let mut index = 0u32;
+    let mut data_buf = vec![0u8; 2048];
     loop {
         let mut name_buf = [0u16; 512];
         let mut name_len = name_buf.len() as u32;
@@ -289,25 +503,16 @@ pub(crate) fn clean_audio_policy_config(install_dir_norm: &str, exe_names: &[Str
 
         unsafe {
             let mut h_sub = HKEY::default();
-            if RegOpenKeyExW(
-                h_base,
-                PCWSTR(sub_w.as_ptr()),
-                0,
-                KEY_READ,
-                &mut h_sub,
-            )
-            .is_ok()
-            {
+            if RegOpenKeyExW(h_base, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut h_sub).is_ok() {
                 let mut v_idx = 0u32;
                 let mut matches = false;
                 loop {
                     let mut val_name_buf = [0u16; 512];
                     let mut val_name_len = val_name_buf.len() as u32;
                     let mut val_type = 0u32;
-                    let mut data_buf = [0u8; 2048];
                     let mut data_len = data_buf.len() as u32;
 
-                    let v_stat = RegEnumValueW(
+                    let mut v_stat = RegEnumValueW(
                         h_sub,
                         v_idx,
                         PWSTR(val_name_buf.as_mut_ptr()),
@@ -317,15 +522,42 @@ pub(crate) fn clean_audio_policy_config(install_dir_norm: &str, exe_names: &[Str
                         Some(data_buf.as_mut_ptr()),
                         Some(&mut data_len),
                     );
-                    if v_stat.is_err() {
+                    if v_stat == ERROR_MORE_DATA && data_len <= 1024 * 1024 {
+                        data_buf.resize(data_len as usize, 0);
+                        val_name_len = val_name_buf.len() as u32;
+                        data_len = data_buf.len() as u32;
+                        v_stat = RegEnumValueW(
+                            h_sub,
+                            v_idx,
+                            PWSTR(val_name_buf.as_mut_ptr()),
+                            &mut val_name_len,
+                            None,
+                            Some(&mut val_type),
+                            Some(data_buf.as_mut_ptr()),
+                            Some(&mut data_len),
+                        );
+                    }
+                    if v_stat == ERROR_NO_MORE_ITEMS {
                         break;
                     }
+                    if v_stat.is_err() {
+                        v_idx += 1;
+                        continue;
+                    }
 
-                    let data_u16 = bytes_to_u16_vec(&data_buf[..data_len as usize]);
-                    let data_str = String::from_utf16_lossy(&data_u16).to_lowercase();
-                    if (!install_dir_norm.is_empty() && data_str.contains(install_dir_norm))
-                        || exe_names.iter().any(|e| data_str.contains(e))
-                    {
+                    let data_str =
+                        decode_reg_utf16(&data_buf[..(data_len as usize).min(data_buf.len())])
+                            .to_lowercase();
+                    let dir_matched = (!install_dir_norm.is_empty()
+                        && contains_path_with_boundary(&data_str, install_dir_norm))
+                        || (!dir_without_drive.is_empty()
+                            && contains_path_with_boundary(&data_str, dir_without_drive));
+                    let exe_matched = dir_matched
+                        || (install_dir_norm.is_empty()
+                            && safe_exe_names
+                                .iter()
+                                .any(|e| contains_path_with_boundary(&data_str, e)));
+                    if dir_matched || exe_matched {
                         matches = true;
                         break;
                     }
@@ -405,11 +637,18 @@ fn clean_start_menu_tile_properties(
             targets_to_delete.push(format!("{}\\W~{}\\{}", base_key_str, drive, rest));
         }
         if let Some(parent) = Path::new(&sc_clean).parent() {
-            let p_str = parent.to_string_lossy().replace('/', "\\");
-            if let Some(colon_pos) = p_str.find(':') {
-                let drive = &p_str[..colon_pos + 1];
-                let rest = p_str[colon_pos + 1..].trim_start_matches('\\');
-                targets_to_delete.push(format!("{}\\W~{}\\{}", base_key_str, drive, rest));
+            // Only remove the parent TileProperties entry when it is a dedicated app subfolder
+            // strictly inside Start Menu\Programs (never Start Menu\Programs itself).
+            let is_dedicated_subfolder = get_known_folder_path(false)
+                .map(|prog_dir| parent != prog_dir && parent.starts_with(&prog_dir))
+                .unwrap_or(false);
+            if is_dedicated_subfolder {
+                let p_str = parent.to_string_lossy().replace('/', "\\");
+                if let Some(colon_pos) = p_str.find(':') {
+                    let drive = &p_str[..colon_pos + 1];
+                    let rest = p_str[colon_pos + 1..].trim_start_matches('\\');
+                    targets_to_delete.push(format!("{}\\W~{}\\{}", base_key_str, drive, rest));
+                }
             }
         }
     }
@@ -556,40 +795,73 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
 
     let uninstall_base = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
     let uninstall_base_w = to_wide(uninstall_base);
+    let mut uninstall_deleted = 0usize;
 
-    for (root, hive_name) in hives {
+    for (root, _hive_name) in hives {
         for access in access_views {
             unsafe {
                 let mut h_base = HKEY::default();
-                if RegOpenKeyExW(root, PCWSTR(uninstall_base_w.as_ptr()), 0, access, &mut h_base).is_ok() {
+                if RegOpenKeyExW(
+                    root,
+                    PCWSTR(uninstall_base_w.as_ptr()),
+                    0,
+                    access,
+                    &mut h_base,
+                )
+                .is_ok()
+                {
                     for target in &targets {
                         let target_w = to_wide(target);
-                        let _ = RegDeleteTreeW(h_base, PCWSTR(target_w.as_ptr()));
-                        let _ = RegDeleteKeyW(h_base, PCWSTR(target_w.as_ptr()));
-                        let _ = RegDeleteKeyExW(h_base, PCWSTR(target_w.as_ptr()), access.0, 0);
+                        let tree_ok = RegDeleteTreeW(h_base, PCWSTR(target_w.as_ptr())).is_ok();
+                        let key_ok = RegDeleteKeyW(h_base, PCWSTR(target_w.as_ptr())).is_ok();
+                        if tree_ok || key_ok {
+                            uninstall_deleted += 1;
+                        }
                     }
                     let _ = RegCloseKey(h_base);
                 }
             }
         }
-        let _ = hive_name;
     }
-    logs.push(format!("已彻底移除 Windows 应用卸载项 (Uninstall\\{})", app_id));
+    if uninstall_deleted > 0 {
+        logs.push(format!(
+            "已彻底移除 Windows 应用卸载项 (Uninstall\\{})",
+            app_id
+        ));
+    }
 
-    // 2. App Paths (HKCU & HKLM)
-    for exe_rel in receipt.installed_files.iter().filter(|f| f.to_lowercase().ends_with(".exe")) {
-        if let Some(file_name) = Path::new(exe_rel).file_name().and_then(|f| f.to_str()) {
-            let app_paths_base = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths";
-            let app_paths_base_w = to_wide(app_paths_base);
-            let file_name_w = to_wide(file_name);
-            for (root, _) in hives {
-                for access in access_views {
-                    unsafe {
-                        let mut h_paths = HKEY::default();
-                        if RegOpenKeyExW(root, PCWSTR(app_paths_base_w.as_ptr()), 0, access, &mut h_paths).is_ok() {
-                            let _ = RegDeleteTreeW(h_paths, PCWSTR(file_name_w.as_ptr()));
-                            let _ = RegDeleteKeyW(h_paths, PCWSTR(file_name_w.as_ptr()));
-                            let _ = RegCloseKey(h_paths);
+    // 2. App Paths (HKCU & HKLM) — only delete entries confirmed to reference `install_dir`
+    if !install_dir_norm.is_empty() {
+        for exe_rel in receipt
+            .installed_files
+            .iter()
+            .filter(|f| f.to_lowercase().ends_with(".exe"))
+        {
+            if let Some(file_name) = Path::new(exe_rel).file_name().and_then(|f| f.to_str()) {
+                let app_paths_base = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths";
+                let full_entry = format!("{}\\{}", app_paths_base, file_name);
+                let app_paths_base_w = to_wide(app_paths_base);
+                let file_name_w = to_wide(file_name);
+                for (root, _) in hives {
+                    if !key_references_install_dir(root, &full_entry, &install_dir_norm) {
+                        continue;
+                    }
+                    for access in access_views {
+                        unsafe {
+                            let mut h_paths = HKEY::default();
+                            if RegOpenKeyExW(
+                                root,
+                                PCWSTR(app_paths_base_w.as_ptr()),
+                                0,
+                                access,
+                                &mut h_paths,
+                            )
+                            .is_ok()
+                            {
+                                let _ = RegDeleteTreeW(h_paths, PCWSTR(file_name_w.as_ptr()));
+                                let _ = RegDeleteKeyW(h_paths, PCWSTR(file_name_w.as_ptr()));
+                                let _ = RegCloseKey(h_paths);
+                            }
                         }
                     }
                 }
@@ -598,8 +870,12 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
     }
 
     // 3. User configuration keys under HKCU\Software & HKLM\Software
-    if !app_name.is_empty() {
+    let app_name_lower = app_name.to_lowercase();
+    let app_id_lower = app_id.to_lowercase();
+    let publisher_lower = publisher.to_lowercase();
+    if !is_protected_software_key(&app_name_lower) {
         let soft_w = to_wide("Software");
+        let mut vendor_deleted = 0usize;
         for (root, _) in hives {
             unsafe {
                 let mut h_soft = HKEY::default();
@@ -612,7 +888,7 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
                 )
                 .is_ok()
                 {
-                    if !publisher.is_empty() {
+                    if !is_protected_software_key(&publisher_lower) {
                         let pub_w = to_wide(publisher);
                         let mut h_pub = HKEY::default();
                         if RegOpenKeyExW(
@@ -625,25 +901,37 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
                         .is_ok()
                         {
                             let app_w = to_wide(app_name);
-                            let _ = RegDeleteTreeW(h_pub, PCWSTR(app_w.as_ptr()));
-                            let _ = RegDeleteKeyW(h_pub, PCWSTR(app_w.as_ptr()));
+                            let t = RegDeleteTreeW(h_pub, PCWSTR(app_w.as_ptr())).is_ok();
+                            let k = RegDeleteKeyW(h_pub, PCWSTR(app_w.as_ptr())).is_ok();
+                            if t || k {
+                                vendor_deleted += 1;
+                            }
                             let _ = RegCloseKey(h_pub);
                         }
+                        // Only deletes publisher key if it is now empty.
                         let _ = RegDeleteKeyW(h_soft, PCWSTR(pub_w.as_ptr()));
                     }
                     let app_w = to_wide(app_name);
-                    let _ = RegDeleteTreeW(h_soft, PCWSTR(app_w.as_ptr()));
-                    let _ = RegDeleteKeyW(h_soft, PCWSTR(app_w.as_ptr()));
-                    if !app_id.is_empty() && app_id != app_name {
+                    if RegDeleteTreeW(h_soft, PCWSTR(app_w.as_ptr())).is_ok()
+                        || RegDeleteKeyW(h_soft, PCWSTR(app_w.as_ptr())).is_ok()
+                    {
+                        vendor_deleted += 1;
+                    }
+                    if !is_protected_software_key(&app_id_lower) && app_id != app_name {
                         let id_w = to_wide(app_id);
-                        let _ = RegDeleteTreeW(h_soft, PCWSTR(id_w.as_ptr()));
-                        let _ = RegDeleteKeyW(h_soft, PCWSTR(id_w.as_ptr()));
+                        if RegDeleteTreeW(h_soft, PCWSTR(id_w.as_ptr())).is_ok()
+                            || RegDeleteKeyW(h_soft, PCWSTR(id_w.as_ptr())).is_ok()
+                        {
+                            vendor_deleted += 1;
+                        }
                     }
                     let _ = RegCloseKey(h_soft);
                 }
             }
         }
-        logs.push("已清理用户与厂商配置项 (Software\\Publisher\\App)".to_string());
+        if vendor_deleted > 0 {
+            logs.push("已清理用户与厂商配置项 (Software\\Publisher\\App)".to_string());
+        }
     }
 
     // 4. Windows Shell MuiCache
@@ -652,9 +940,8 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
             HKEY_CURRENT_USER,
             "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache",
             |name, _| {
-                let lower = name.to_lowercase();
-                lower.contains(&install_dir_norm)
-                    || (!app_name.is_empty() && lower.contains(&app_name.to_lowercase()))
+                let lower = name.replace('/', "\\").to_lowercase();
+                contains_path_with_boundary(&lower, &install_dir_norm)
             },
         );
         if mui_count > 0 {
@@ -668,11 +955,10 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
             HKEY_CURRENT_USER,
             "Software\\Microsoft\\Windows\\CurrentVersion\\UFH\\SHC",
             |name, data| {
-                let lower_name = name.to_lowercase();
-                let data_str = String::from_utf16_lossy(&bytes_to_u16_vec(data)).to_lowercase();
-                lower_name.contains(&install_dir_norm)
-                    || data_str.contains(&install_dir_norm)
-                    || (!app_name.is_empty() && data_str.contains(&app_name.to_lowercase()))
+                let lower_name = name.replace('/', "\\").to_lowercase();
+                let data_str = decode_reg_utf16(data).replace('/', "\\").to_lowercase();
+                contains_path_with_boundary(&lower_name, &install_dir_norm)
+                    || contains_path_with_boundary(&data_str, &install_dir_norm)
             },
         );
         if shc_count > 0 {
@@ -694,8 +980,8 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
                     sub
                 ),
                 |name, _| {
-                    let lower = name.to_lowercase();
-                    lower.contains(&install_dir_norm)
+                    let lower = name.replace('/', "\\").to_lowercase();
+                    contains_path_with_boundary(&lower, &install_dir_norm)
                 },
             );
         }
@@ -751,23 +1037,28 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
                         HKEY_CURRENT_USER,
                         &format!("{}\\{}", feat_base, sub),
                         |name, _| {
-                            let lower = name.to_lowercase();
-                            lower.contains(&install_dir_norm)
-                                || (!app_name.is_empty() && lower.contains(&app_name.to_lowercase()))
+                            let lower = name.replace('/', "\\").to_lowercase();
+                            contains_path_with_boundary(&lower, &install_dir_norm)
                         },
                     );
                 }
             }
         }
         if feat_count > 0 {
-            logs.push(format!("已清理系统运行与切换记录 (FeatureUsage, {} 条)", feat_count));
+            logs.push(format!(
+                "已清理系统运行与切换记录 (FeatureUsage, {} 条)",
+                feat_count
+            ));
         }
     }
 
     // 8. Start Menu TileProperties
     let tile_count = clean_start_menu_tile_properties(receipt, app_id, app_name, &install_dir_norm);
     if tile_count > 0 {
-        logs.push(format!("已清理开始菜单磁贴属性项 (TileProperties, {} 处)", tile_count));
+        logs.push(format!(
+            "已清理开始菜单磁贴属性项 (TileProperties, {} 处)",
+            tile_count
+        ));
     }
 
     // 9. Startup Run and RunOnce entries (HKCU & HKLM)
@@ -779,10 +1070,11 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
                 &format!("Software\\Microsoft\\Windows\\CurrentVersion\\{}", run_key),
                 |name, data| {
                     let lower_name = name.to_lowercase();
-                    let data_str = String::from_utf16_lossy(&bytes_to_u16_vec(data)).to_lowercase();
-                    lower_name == app_name.to_lowercase()
-                        || lower_name == app_id.to_lowercase()
-                        || (!install_dir_norm.is_empty() && data_str.contains(&install_dir_norm))
+                    let data_str = decode_reg_utf16(data).replace('/', "\\").to_lowercase();
+                    (!app_name_lower.is_empty() && lower_name == app_name_lower)
+                        || (!app_id_lower.is_empty() && lower_name == app_id_lower)
+                        || (!install_dir_norm.is_empty()
+                            && contains_path_with_boundary(&data_str, &install_dir_norm))
                 },
             );
         }
@@ -797,19 +1089,27 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
         for sub in ["Run", "Run32", "StartupFolder"] {
             startup_appr_count += clean_matching_values_in_key(
                 root,
-                &format!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\{}", sub),
+                &format!(
+                    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\{}",
+                    sub
+                ),
                 |name, data| {
-                    let lower_name = name.to_lowercase();
-                    let data_str = String::from_utf16_lossy(&bytes_to_u16_vec(data)).to_lowercase();
-                    lower_name == app_name.to_lowercase()
-                        || lower_name == app_id.to_lowercase()
-                        || (!install_dir_norm.is_empty() && (lower_name.contains(&install_dir_norm) || data_str.contains(&install_dir_norm)))
+                    let lower_name = name.replace('/', "\\").to_lowercase();
+                    let data_str = decode_reg_utf16(data).replace('/', "\\").to_lowercase();
+                    (!app_name_lower.is_empty() && lower_name == app_name_lower)
+                        || (!app_id_lower.is_empty() && lower_name == app_id_lower)
+                        || (!install_dir_norm.is_empty()
+                            && (contains_path_with_boundary(&lower_name, &install_dir_norm)
+                                || contains_path_with_boundary(&data_str, &install_dir_norm)))
                 },
             );
         }
     }
     if startup_appr_count > 0 {
-        logs.push(format!("已清理启动任务状态项 (StartupApproved, {} 条)", startup_appr_count));
+        logs.push(format!(
+            "已清理启动任务状态项 (StartupApproved, {} 条)",
+            startup_appr_count
+        ));
     }
 
     // 11. AppCompatFlags Layers
@@ -819,15 +1119,15 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
                 root,
                 "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers",
                 |name, _| {
-                    let lower = name.to_lowercase();
-                    lower.contains(&install_dir_norm)
+                    let lower = name.replace('/', "\\").to_lowercase();
+                    contains_path_with_boundary(&lower, &install_dir_norm)
                 },
             );
         }
     }
 
     // 12. Notification Toast Settings
-    if !app_id.is_empty() || !app_name.is_empty() {
+    if !app_id_lower.is_empty() || app_name_lower.len() >= 4 {
         let mut notif_count = 0;
         for (root, _) in hives {
             notif_count += clean_matching_subkeys_in_key(
@@ -835,8 +1135,10 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
                 "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings",
                 |sub| {
                     let lower = sub.to_lowercase();
-                    lower == app_id.to_lowercase()
-                        || (!app_name.is_empty() && lower.contains(&app_name.to_lowercase()))
+                    (!app_id_lower.is_empty() && lower == app_id_lower)
+                        || (app_name_lower.len() >= 4
+                            && (lower == app_name_lower
+                                || contains_path_with_boundary(&lower, &install_dir_norm)))
                 },
             );
         }
@@ -845,15 +1147,24 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
         }
     }
 
-    // 13. Classes Applications entries
-    for exe_rel in receipt.installed_files.iter().filter(|f| f.to_lowercase().ends_with(".exe")) {
-        if let Some(file_name) = Path::new(exe_rel).file_name().and_then(|f| f.to_str()) {
-            let class_app = format!("Software\\Classes\\Applications\\{}", file_name);
-            let class_app_w = to_wide(&class_app);
-            for (root, _) in hives {
-                unsafe {
-                    let _ = RegDeleteTreeW(root, PCWSTR(class_app_w.as_ptr()));
-                    let _ = RegDeleteKeyW(root, PCWSTR(class_app_w.as_ptr()));
+    // 13. Classes Applications entries — only remove entries referencing `install_dir`
+    if !install_dir_norm.is_empty() {
+        for exe_rel in receipt
+            .installed_files
+            .iter()
+            .filter(|f| f.to_lowercase().ends_with(".exe"))
+        {
+            if let Some(file_name) = Path::new(exe_rel).file_name().and_then(|f| f.to_str()) {
+                let class_app = format!("Software\\Classes\\Applications\\{}", file_name);
+                let class_app_w = to_wide(&class_app);
+                for (root, _) in hives {
+                    if !key_references_install_dir(root, &class_app, &install_dir_norm) {
+                        continue;
+                    }
+                    unsafe {
+                        let _ = RegDeleteTreeW(root, PCWSTR(class_app_w.as_ptr()));
+                        let _ = RegDeleteKeyW(root, PCWSTR(class_app_w.as_ptr()));
+                    }
                 }
             }
         }
@@ -869,7 +1180,10 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
         .collect();
     let audio_count = clean_audio_policy_config(&install_dir_norm, &exe_lowers);
     if audio_count > 0 {
-        logs.push(format!("已清理系统音频配置缓存 (Audio Policy, {} 处)", audio_count));
+        logs.push(format!(
+            "已清理系统音频配置缓存 (Audio Policy, {} 处)",
+            audio_count
+        ));
     }
 
     // 15. DirectX UserGpuPreferences
@@ -878,12 +1192,15 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
             HKEY_CURRENT_USER,
             "Software\\Microsoft\\DirectX\\UserGpuPreferences",
             |name, _| {
-                let lower = name.to_lowercase();
-                lower.contains(&install_dir_norm)
+                let lower = name.replace('/', "\\").to_lowercase();
+                contains_path_with_boundary(&lower, &install_dir_norm)
             },
         );
         if gpu_count > 0 {
-            logs.push(format!("已清理显卡首选项缓存 (DirectX GPU, {} 条)", gpu_count));
+            logs.push(format!(
+                "已清理显卡首选项缓存 (DirectX GPU, {} 条)",
+                gpu_count
+            ));
         }
     }
 
@@ -893,17 +1210,24 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
             HKEY_LOCAL_MACHINE,
             "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules",
             |_, data| {
-                let data_str = String::from_utf16_lossy(&bytes_to_u16_vec(data)).to_lowercase();
-                data_str.contains(&install_dir_norm)
+                let data_str = decode_reg_utf16(data).replace('/', "\\").to_lowercase();
+                contains_path_with_boundary(&data_str, &install_dir_norm)
             },
         );
         if fw_count > 0 {
-            logs.push(format!("已清理系统防火墙规则 (FirewallRules, {} 条)", fw_count));
+            logs.push(format!(
+                "已清理系统防火墙规则 (FirewallRules, {} 条)",
+                fw_count
+            ));
         }
     }
 
-    // 17. Explorer FileExts OpenWithList
-    if !exe_lowers.is_empty() {
+    // 17. Explorer FileExts OpenWithList (only non-generic app executables)
+    let unique_exe_lowers: Vec<String> = exe_lowers
+        .into_iter()
+        .filter(|e| !is_generic_exe_basename(e))
+        .collect();
+    if !unique_exe_lowers.is_empty() {
         let file_exts_base = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts";
         let file_exts_w = to_wide(file_exts_base);
         unsafe {
@@ -947,8 +1271,8 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
                         HKEY_CURRENT_USER,
                         &open_with_key,
                         |_, data| {
-                            let data_str = String::from_utf16_lossy(&bytes_to_u16_vec(data)).to_lowercase();
-                            exe_lowers.iter().any(|e| data_str == *e)
+                            let data_str = decode_reg_utf16(data).trim().to_lowercase();
+                            unique_exe_lowers.contains(&data_str)
                         },
                     );
                 }

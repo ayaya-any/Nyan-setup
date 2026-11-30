@@ -35,7 +35,7 @@ impl InstallerWindowState {
                 }
             }
             WizardMode::Uninstaller { .. } => {
-                if self.uninstall_done {
+                if self.uninstall_done || self.is_working {
                     let card =
                         RectF::new(18.0, 52.0, self.width_dip - 36.0, self.height_dip - 68.0);
                     Some(RectF::new(
@@ -58,14 +58,18 @@ impl InstallerWindowState {
         let scrollbar_reserve = 14.0;
 
         let content_h = (self.logs.len() as f32) * row_h;
-        let content_w = self
-            .logs
-            .iter()
-            .map(|line| {
-                self.renderer
-                    .measure_text_width(line, &self.renderer.font_mono)
-            })
-            .fold(0.0_f32, f32::max);
+        // O(1) lookup via incrementally cached `log_max_width` (falls back only when `logs` was populated directly).
+        let content_w = if self.log_max_width > 0.0 || self.logs.is_empty() {
+            self.log_max_width
+        } else {
+            self.logs
+                .iter()
+                .map(|line| {
+                    self.renderer
+                        .measure_text_width(line, &self.renderer.font_mono)
+                })
+                .fold(0.0_f32, f32::max)
+        };
 
         let base_w = (log_box.w - pad_x * 2.0).max(40.0);
         let base_h = (log_box.h - pad_y * 2.0).max(40.0);

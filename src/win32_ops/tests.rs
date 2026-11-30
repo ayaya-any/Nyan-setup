@@ -10,22 +10,51 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 
+struct RegKeyCleanupGuard(Vec<String>);
+
+impl RegKeyCleanupGuard {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn track(&mut self, subkey: String) {
+        self.0.push(subkey);
+    }
+}
+
+impl Drop for RegKeyCleanupGuard {
+    fn drop(&mut self) {
+        for subkey in self.0.iter().rev() {
+            let w = to_wide(subkey);
+            unsafe {
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()));
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()));
+            }
+        }
+    }
+}
+
 #[test]
 fn test_register_and_remove_uninstall() {
     let test_app_id = "test.nyan.cleanup.check";
+    let mut reg_guard = RegKeyCleanupGuard::new();
+    reg_guard.track(format!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}",
+        test_app_id
+    ));
     let temp_dir = std::env::temp_dir().join("fake_nyan_install_test");
     let _ = fs::create_dir_all(&temp_dir);
 
-    register_uninstall_entry(
-        test_app_id,
-        "Test Nyan App",
-        "1.0.0",
-        "Test Publisher",
-        &temp_dir,
-        &temp_dir.join("app.exe"),
-        &temp_dir.join("unins000.exe"),
-        1024,
-    )
+    register_uninstall_entry(&UninstallEntry {
+        app_id: test_app_id,
+        app_name: "Test Nyan App",
+        app_version: "1.0.0",
+        publisher: "Test Publisher",
+        install_dir: &temp_dir,
+        main_exe_path: &temp_dir.join("app.exe"),
+        uninstaller_exe_path: &temp_dir.join("unins000.exe"),
+        estimated_size_kb: 1024,
+    })
     .expect("register");
 
     let detected = detect_existing_installation(test_app_id, &temp_dir);
@@ -74,20 +103,27 @@ fn test_deep_registry_cleanup() {
     let app_id = "test.nyan.deepclean.app";
     let app_name = "DeepCleanApp";
     let publisher = "TestNyanCorp";
+    let mut reg_guard = RegKeyCleanupGuard::new();
+    reg_guard.track(format!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}",
+        app_id
+    ));
+    reg_guard.track(format!("Software\\{}\\{}", publisher, app_name));
+    reg_guard.track(format!("Software\\{}", publisher));
     let temp_dir = std::env::temp_dir().join("fake_nyan_deepclean_dir");
     let _ = fs::create_dir_all(&temp_dir);
 
     // 1. Create Uninstall Entry
-    register_uninstall_entry(
+    register_uninstall_entry(&UninstallEntry {
         app_id,
         app_name,
-        "1.2.3",
+        app_version: "1.2.3",
         publisher,
-        &temp_dir,
-        &temp_dir.join("app.exe"),
-        &temp_dir.join("unins000.exe"),
-        2048,
-    )
+        install_dir: &temp_dir,
+        main_exe_path: &temp_dir.join("app.exe"),
+        uninstaller_exe_path: &temp_dir.join("unins000.exe"),
+        estimated_size_kb: 2048,
+    })
     .expect("register");
 
     // 2. Create HKCU\Software\TestNyanCorp\DeepCleanApp
@@ -264,13 +300,39 @@ fn test_deep_registry_cleanup() {
 
 #[test]
 fn test_tileproperties_exact_user_path_cleaned() {
-    let install_dir = r"C:\Users\admin\AppData\Local\Programs\Nyan Studio App";
-    let tile_path = format!(
-        "Software\\Microsoft\\Windows\\CurrentVersion\\Start\\TileProperties\\W~C:\\Users\\admin\\AppData\\Local\\Programs\\Nyan Studio App\\NyanApp.exe"
-    );
-    let tile_dir = format!(
-        "Software\\Microsoft\\Windows\\CurrentVersion\\Start\\TileProperties\\W~C:\\Users\\admin\\AppData\\Local\\Programs\\Nyan Studio App"
-    );
+    let fake_dir = std::env::temp_dir().join(format!(
+        "NyanTileCleanTest_{}",
+        unsafe { GetCurrentProcessId() }
+    ));
+    let install_dir = fake_dir.to_string_lossy().replace('/', "\\");
+    let (tile_dir, tile_path) = if let Some(colon_pos) = install_dir.find(':') {
+        let drive = &install_dir[..colon_pos + 1];
+        let rest = install_dir[colon_pos + 1..].trim_start_matches('\\');
+        (
+            format!(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Start\\TileProperties\\W~{}\\{}",
+                drive, rest
+            ),
+            format!(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Start\\TileProperties\\W~{}\\{}\\NyanApp.exe",
+                drive, rest
+            ),
+        )
+    } else {
+        (
+            format!(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Start\\TileProperties\\W~{}",
+                install_dir
+            ),
+            format!(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Start\\TileProperties\\W~{}\\NyanApp.exe",
+                install_dir
+            ),
+        )
+    };
+    let mut reg_guard = RegKeyCleanupGuard::new();
+    reg_guard.track(tile_path.clone());
+    reg_guard.track(tile_dir.clone());
     let tile_path_w = to_wide(&tile_path);
     let tile_dir_w = to_wide(&tile_dir);
 
@@ -355,10 +417,16 @@ fn test_tileproperties_exact_user_path_cleaned() {
 fn test_safe_application_folder_guards() {
     assert!(!is_safe_application_folder(Path::new("C:\\")));
     assert!(!is_safe_application_folder(Path::new("C:\\Windows")));
+    assert!(!is_safe_application_folder(Path::new("D:\\Windows")));
     assert!(!is_safe_application_folder(Path::new("C:\\Windows\\System32")));
+    assert!(!is_safe_application_folder(Path::new("D:\\Windows\\System32")));
     assert!(!is_safe_application_folder(Path::new("C:\\Program Files")));
+    assert!(!is_safe_application_folder(Path::new("D:\\Program Files")));
     assert!(!is_safe_application_folder(Path::new("C:\\Program Files (x86)")));
     assert!(!is_safe_application_folder(Path::new("C:\\Users")));
+    assert!(!is_safe_application_folder(Path::new("C:\\Games")));
+    assert!(!is_safe_application_folder(Path::new(r"C:\Users\admin\..\Windows")));
+    assert!(!is_safe_application_folder(Path::new(r"relative\dir\app")));
 
     if let Ok(userprofile) = std::env::var("USERPROFILE") {
         let up = PathBuf::from(userprofile);
@@ -373,6 +441,28 @@ fn test_safe_application_folder_guards() {
 
     assert!(is_safe_application_folder(Path::new(r"C:\Program Files\Nyan Studio App")));
     assert!(is_safe_application_folder(Path::new(r"D:\Tools\MyApp")));
+}
+
+#[test]
+fn test_windows_quoting_url_guard_and_env_expansion() {
+    // Trailing backslash must be doubled before closing quote per CommandLineToArgvW
+    assert_eq!(quote_windows_arg(r"C:\My App\"), r#""C:\My App\\""#);
+    assert_eq!(quote_windows_arg(r#"a"b"#), r#""a\"b""#);
+    assert_eq!(sanitize_filename(r#"My:App/Name*?"#), "My_App_Name__");
+
+    assert!(is_safe_http_url("https://example.com/download.exe"));
+    assert!(is_safe_http_url("HTTP://example.com/setup"));
+    assert!(!is_safe_http_url("file:///C:/Windows/System32/cmd.exe"));
+    assert!(!is_safe_http_url("cmd.exe"));
+    assert!(!is_safe_http_url("mshta:javascript:alert(1)"));
+    assert!(!is_safe_http_url("https://example.com/a b"));
+
+    // Non-ASCII prefix (German ß whose uppercase expands to SS) + self-referential %INSTALL_DIR% must never panic or loop
+    let expanded = expand_env_and_install_vars(
+        "Straße\\%INSTALL_DIR%\\bin",
+        Some(Path::new(r"C:\Dir\%INSTALL_DIR%\App")),
+    );
+    assert_eq!(expanded, r"Straße\C:\Dir\%INSTALL_DIR%\App\bin");
 }
 
 #[test]
@@ -393,6 +483,8 @@ fn test_audio_policy_config_cleanup() {
     let base_path = "Software\\Microsoft\\Internet Explorer\\LowRegistry\\Audio\\PolicyConfig\\PropertyStore";
     let fake_key_name = "test_nyan_audio_sub_mock";
     let fake_key_full = format!("{}\\{}", base_path, fake_key_name);
+    let mut reg_guard = RegKeyCleanupGuard::new();
+    reg_guard.track(fake_key_full.clone());
     let fake_key_w = to_wide(&fake_key_full);
 
     unsafe {
@@ -504,6 +596,8 @@ fn test_evaluate_prereq_file_and_pe_version() {
 #[test]
 fn test_evaluate_prereq_registry_condition() {
     let test_key = "Software\\NyanPrereqUnitTestKey";
+    let mut reg_guard = RegKeyCleanupGuard::new();
+    reg_guard.track(test_key.to_string());
     let test_key_w = to_wide(test_key);
 
     unsafe {
@@ -681,12 +775,20 @@ fn test_service_discovery_and_image_path_matching() {
         dir_norm,
         dir_prefix
     ));
+    // External unrelated service referencing our directory in a CLI argument must NOT be matched
+    assert!(!image_path_matches_install_dir(
+        r#""C:\OtherVendor\monitor.exe" --watch "C:\Program Files\Nyan Studio App\logs""#,
+        dir_norm,
+        dir_prefix
+    ));
 
     // Create a mock Services registry tree under HKCU to verify `scan_services_in_registry_key`
     let mock_services_base = format!(
         "Software\\NyanSetupMockServices_{}",
         unsafe { GetCurrentProcessId() }
     );
+    let mut reg_guard = RegKeyCleanupGuard::new();
+    reg_guard.track(mock_services_base.clone());
     let app_install_dir = Path::new(r"C:\Program Files\Nyan Studio App");
 
     let create_mock_service =

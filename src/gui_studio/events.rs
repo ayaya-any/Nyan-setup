@@ -14,7 +14,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostQuitMessage, SendMessageW, ShowWindow, HTCAPTION, SW_MINIMIZE, WM_NCLBUTTONDOWN,
+    DestroyWindow, SendMessageW, ShowWindow, HTCAPTION, SW_MINIMIZE, WM_NCLBUTTONDOWN,
 };
 
 impl StudioWindowState {
@@ -56,8 +56,10 @@ impl StudioWindowState {
             return;
         }
         if D2DRenderer::header_close_rect(w).contains(x, y) {
-            unsafe {
-                PostQuitMessage(0);
+            if !self.is_building {
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
             }
             return;
         }
@@ -301,7 +303,7 @@ impl StudioWindowState {
                 }
             }
             StudioTab::Prerequisites => {
-                self.handle_prereq_tab_click(x, y, card, x0, w_full, btn_next, prev_focus);
+                self.handle_prereq_tab_click(x, y, prev_focus);
             }
             StudioTab::BuildAndTest => {
                 let btn_open_dir = RectF::new(x0, card.y + card.h - 50.0, 146.0, 38.0);
@@ -354,19 +356,28 @@ impl StudioWindowState {
         self.invalidate();
     }
 
+    fn on_focused_field_edited(&mut self, field: FocusedField) {
+        if field == FocusedField::SourceDir {
+            self.schedule_source_rescan();
+        } else if matches!(
+            field,
+            FocusedField::PrereqTarget | FocusedField::PrereqValueName | FocusedField::PrereqExpected
+        ) {
+            self.refresh_prereq_statuses();
+        }
+    }
+
     pub fn on_char(&mut self, ch: char) {
         if ch.is_control() {
             return;
         }
-        let is_src = self.focused_field == FocusedField::SourceDir;
+        let edited_field = self.focused_field;
         let mut ti = self.text_input;
         if let Some(field) = self.active_field_mut() {
             ti.insert_char(field, ch);
             self.text_input = ti;
             self.caret_visible = true;
-            if is_src {
-                self.rescan_source_dir();
-            }
+            self.on_focused_field_edited(edited_field);
             self.invalidate();
         }
     }
@@ -416,15 +427,13 @@ impl StudioWindowState {
                                 set_clipboard_text(self.hwnd, sel);
                             }
                         }
-                        let is_src = self.focused_field == FocusedField::SourceDir;
+                        let edited_field = self.focused_field;
                         let mut ti = self.text_input;
                         if let Some(field) = self.active_field_mut() {
                             ti.delete_selection(field);
                             self.text_input = ti;
                             self.caret_visible = true;
-                            if is_src {
-                                self.rescan_source_dir();
-                            }
+                            self.on_focused_field_edited(edited_field);
                             self.invalidate();
                         }
                     }
@@ -433,15 +442,13 @@ impl StudioWindowState {
                 x if x == b'V' as u16 => {
                     if let Some(clip) = get_clipboard_text(self.hwnd) {
                         let clean: String = clip.lines().next().unwrap_or("").trim().to_string();
-                        let is_src = self.focused_field == FocusedField::SourceDir;
+                        let edited_field = self.focused_field;
                         let mut ti = self.text_input;
                         if let Some(field) = self.active_field_mut() {
                             ti.insert_str(field, &clean);
                             self.text_input = ti;
                             self.caret_visible = true;
-                            if is_src {
-                                self.rescan_source_dir();
-                            }
+                            self.on_focused_field_edited(edited_field);
                             self.invalidate();
                         }
                     }
@@ -481,28 +488,24 @@ impl StudioWindowState {
                 }
             }
             x if x == VK_BACK.0 => {
-                let is_src = self.focused_field == FocusedField::SourceDir;
+                let edited_field = self.focused_field;
                 let mut ti = self.text_input;
                 if let Some(field) = self.active_field_mut() {
                     ti.backspace(field);
                     self.text_input = ti;
                     self.caret_visible = true;
-                    if is_src {
-                        self.rescan_source_dir();
-                    }
+                    self.on_focused_field_edited(edited_field);
                     self.invalidate();
                 }
             }
             x if x == VK_DELETE.0 => {
-                let is_src = self.focused_field == FocusedField::SourceDir;
+                let edited_field = self.focused_field;
                 let mut ti = self.text_input;
                 if let Some(field) = self.active_field_mut() {
                     ti.delete_forward(field);
                     self.text_input = ti;
                     self.caret_visible = true;
-                    if is_src {
-                        self.rescan_source_dir();
-                    }
+                    self.on_focused_field_edited(edited_field);
                     self.invalidate();
                 }
             }
@@ -563,6 +566,14 @@ impl StudioWindowState {
                     (self.license_scroll_line + 3).min(total_lines.saturating_sub(5));
             } else {
                 self.license_scroll_line = self.license_scroll_line.saturating_sub(3);
+            }
+            self.invalidate();
+        } else if self.active_tab == StudioTab::Prerequisites {
+            let max_off = self.config.prerequisites.len().saturating_sub(6);
+            if delta < 0 {
+                self.prereq_scroll_offset = (self.prereq_scroll_offset + 1).min(max_off);
+            } else {
+                self.prereq_scroll_offset = self.prereq_scroll_offset.saturating_sub(1);
             }
             self.invalidate();
         }

@@ -19,6 +19,13 @@ impl InstallerWindowState {
             return;
         }
 
+        let hr = self.draw_inner();
+        if hr.is_err() {
+            self.renderer.discard_target();
+        }
+    }
+
+    fn draw_inner(&self) -> windows::core::Result<()> {
         let w = self.width_dip;
         let h = self.height_dip;
         let mx = self.mouse_x;
@@ -67,12 +74,11 @@ impl InstallerWindowState {
                 let card = self.installer_card_rect();
                 self.renderer.draw_card(card, 14.0, &pal);
 
-                let manifest_clone = manifest.clone();
                 match self.step {
-                    WizardStep::WelcomeAndLicense => self.draw_step_welcome(card, &manifest_clone),
-                    WizardStep::CustomOptions => self.draw_step_options(card, &manifest_clone),
+                    WizardStep::WelcomeAndLicense => self.draw_step_welcome(card, manifest),
+                    WizardStep::CustomOptions => self.draw_step_options(card, manifest),
                     WizardStep::Installing => self.draw_step_installing(card),
-                    WizardStep::Completed => self.draw_step_completed(card, &manifest_clone),
+                    WizardStep::Completed => self.draw_step_completed(card, manifest),
                 }
 
                 if self.show_process_conflict_modal {
@@ -92,8 +98,7 @@ impl InstallerWindowState {
                 );
                 let card = RectF::new(18.0, 52.0, w - 36.0, h - 68.0);
                 self.renderer.draw_card(card, 14.0, &pal);
-                let receipt_clone = receipt.clone();
-                self.draw_uninstaller_view(card, &receipt_clone);
+                self.draw_uninstaller_view(card, receipt);
             }
         }
 
@@ -104,10 +109,7 @@ impl InstallerWindowState {
             pal.outline,
         );
 
-        let hr = unsafe { self.renderer.rt().EndDraw(None, None) };
-        if hr.is_err() {
-            self.renderer.discard_target();
-        }
+        unsafe { self.renderer.rt().EndDraw(None, None) }
     }
 
     /// Draw a clean Pill Stepper where connector lines only span gaps between pills.
@@ -892,18 +894,33 @@ impl InstallerWindowState {
             1,
         );
 
-        let chk_launch = RectF::new(cx - 170.0, card.y + 206.0, 340.0, 42.0);
-        self.renderer.draw_checkbox(
-            chk_launch,
-            self.opt_launch_now,
-            chk_launch.contains(mx, my),
-            &format!(
-                "立即运行 {} ({})",
-                manifest.config.app_name, manifest.config.main_exe
-            ),
-            None,
-            &pal,
-        );
+        let is_elevated = crate::win32_ops::is_current_process_elevated();
+        let chk_launch = RectF::new(cx - 210.0, card.y + 206.0, 420.0, 44.0);
+        if is_elevated {
+            self.renderer.draw_checkbox(
+                chk_launch,
+                false,
+                false,
+                &format!(
+                    "立即运行 {} ({})",
+                    manifest.config.app_name, manifest.config.main_exe
+                ),
+                Some("管理员提权模式下已禁用自动启动，请完成后手动启动程序"),
+                &pal,
+            );
+        } else {
+            self.renderer.draw_checkbox(
+                chk_launch,
+                self.opt_launch_now,
+                chk_launch.contains(mx, my),
+                &format!(
+                    "立即运行 {} ({})",
+                    manifest.config.app_name, manifest.config.main_exe
+                ),
+                None,
+                &pal,
+            );
+        }
 
         let footer_line_y = card.y + card.h - 62.0;
         self.renderer.draw_line(
@@ -994,17 +1011,17 @@ impl InstallerWindowState {
         );
         let btn_y = card.y + card.h - 50.0;
 
-        if !self.uninstall_done {
+        if !self.uninstall_done && !self.is_working {
             self.renderer
                 .fill_rounded_rect(log_box, 10.0, pal.surface_variant);
             self.renderer
                 .draw_rounded_rect(log_box, 10.0, 1.0, pal.outline_subtle);
             self.renderer.draw_text(
                 "点击下方“确认卸载并清理”将从您的电脑中移除以下内容：\n\n\
-                • 自动结束正在运行的目标程序进程\n\
-                • 安装目录中的所有程序文件与组件\n\
+                • 自动停止并注销关联的系统服务与运行中的目标程序进程\n\
+                • 安装清单中的所有程序文件与空目录（保留未追踪用户数据）\n\
                 • 桌面快捷方式与开始菜单程序组快捷方式\n\
-                • Windows 注册表中的“应用和功能”卸载项",
+                • Windows 注册表中的“应用和功能”卸载项及关联缓存",
                 &self.renderer.font_body,
                 log_box.inset(20.0, 20.0),
                 pal.text_primary,
@@ -1035,6 +1052,17 @@ impl InstallerWindowState {
                 true,
                 &pal,
                 &self.ripples,
+            );
+        } else if self.is_working {
+            self.draw_scrollable_log_box(log_box, true);
+            self.renderer.draw_text(
+                "正在后台执行卸载与深度清理，请稍候...",
+                &self.renderer.font_caption,
+                RectF::new(x0, btn_y, w_full, 38.0),
+                pal.text_muted,
+                0,
+                1,
+                false,
             );
         } else {
             self.draw_scrollable_log_box(log_box, true);

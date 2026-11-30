@@ -2,12 +2,16 @@ use crate::d2d::{
     rgb, rgba, D2DRenderer, MaterialPalette, RectF, RippleEffect, TextInputState, ThemeMode,
     VectorIcon,
 };
+use windows::Win32::Foundation::{BOOL, HWND, POINT};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_NONE, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_NONE, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::UI::Input::Ime::{
+    ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +71,7 @@ impl D2DRenderer {
     }
 
     /// Draw a Material 3 Button with centered icon + label and ripple clipping.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_button(
         &self,
         rect: RectF,
@@ -173,7 +178,41 @@ impl D2DRenderer {
         }
     }
 
-    /// Hit-test a mouse `mx` coordinate inside a text field `rect`, returning the closest character index.
+    /// Position the Win32 IME candidate/composition window near the active text field caret.
+    pub fn update_ime_position(&self, hwnd: HWND, rect: RectF, value: &str, caret_pos: usize) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        let inner = rect.inset(10.0, 4.0);
+        let char_len = TextInputState::char_len(value);
+        let clamped = caret_pos.min(char_len);
+        let scroll_x = self.text_field_scroll_x(rect, value, clamped);
+        let prefix_b = TextInputState::byte_index_of_char(value, clamped);
+        let caret_x_dip =
+            (inner.x - scroll_x + self.measure_text_width(&value[..prefix_b], &self.font_body))
+                .clamp(inner.x, inner.x + inner.w);
+        let caret_y_dip = rect.y + rect.h;
+
+        let scale = self.dpi_scale.max(1.0);
+        let form = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: POINT {
+                x: (caret_x_dip * scale).round() as i32,
+                y: (caret_y_dip * scale).round() as i32,
+            },
+            rcArea: Default::default(),
+        };
+        unsafe {
+            let himc = ImmGetContext(hwnd);
+            if !himc.is_invalid() {
+                let _ = ImmSetCompositionWindow(himc, &form);
+                let _ = ImmReleaseContext(hwnd, himc);
+            }
+        }
+    }
+
+    /// Hit-test a mouse `mx` coordinate inside a text field `rect`, returning the closest character index
+    /// in O(1) via DirectWrite `IDWriteTextLayout::HitTestPoint`.
     pub fn hit_test_text_field_char(
         &self,
         rect: RectF,
@@ -181,33 +220,67 @@ impl D2DRenderer {
         mx: f32,
         current_caret_pos: usize,
     ) -> usize {
+        if value.is_empty() {
+            return 0;
+        }
         let inner = rect.inset(10.0, 4.0);
-        let scroll_x = if current_caret_pos <= TextInputState::char_len(value) {
+        let char_len = TextInputState::char_len(value);
+        let scroll_x = if current_caret_pos <= char_len {
             self.text_field_scroll_x(rect, value, current_caret_pos)
         } else {
             0.0
         };
         let target_x = (mx - inner.x + scroll_x).max(0.0);
 
-        let char_len = TextInputState::char_len(value);
-        let mut best_idx = 0usize;
-        let mut best_dist = target_x.abs();
-
-        for i in 1..=char_len {
-            let b = TextInputState::byte_index_of_char(value, i);
-            let w = self.measure_text_width(&value[..b], &self.font_body);
-            let dist = (w - target_x).abs();
-            if dist <= best_dist {
-                best_dist = dist;
-                best_idx = i;
-            } else {
-                break;
+        unsafe {
+            let _ = self
+                .font_body
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = self
+                .font_body
+                .SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let no_trim = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_NONE,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let _ = self.font_body.SetTrimming(&no_trim, None);
+            let wide: Vec<u16> = value.encode_utf16().collect();
+            if let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(&wide, &self.font_body, 8192.0, 200.0)
+            {
+                let mut is_trailing = BOOL(0);
+                let mut is_inside = BOOL(0);
+                let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+                if layout
+                    .HitTestPoint(target_x, 0.0, &mut is_trailing, &mut is_inside, &mut metrics)
+                    .is_ok()
+                {
+                    let utf16_pos = (metrics.textPosition
+                        + if is_trailing.as_bool() {
+                            metrics.length
+                        } else {
+                            0
+                        }) as usize;
+                    let mut u16_acc = 0usize;
+                    let mut char_idx = 0usize;
+                    for ch in value.chars() {
+                        if u16_acc >= utf16_pos {
+                            break;
+                        }
+                        u16_acc += ch.len_utf16();
+                        char_idx += 1;
+                    }
+                    return char_idx.min(char_len);
+                }
             }
         }
-        best_idx
+        char_len
     }
 
     /// Draw a Material Outlined TextField with label above, selection highlight, and cursor caret.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text_field(
         &self,
         rect: RectF,
@@ -237,6 +310,7 @@ impl D2DRenderer {
     }
 
     /// Draw a Material Outlined TextField with full `TextInputState` (selection range + cursor position).
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text_field_with_sel(
         &self,
         rect: RectF,
@@ -440,6 +514,7 @@ impl D2DRenderer {
     }
 
     /// Draw a floating Material 3 Dropdown Popup Menu on top of other UI controls.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_dropdown_menu(
         &self,
         trigger_rect: RectF,
@@ -602,6 +677,7 @@ impl D2DRenderer {
     }
 
     /// Draw custom borderless Material window titlebar with dynamic badge placement.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_window_header(
         &self,
         width: f32,

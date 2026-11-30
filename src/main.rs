@@ -12,12 +12,13 @@ use crate::cli::{attach_parent_console, handle_cli_subcommands};
 use crate::gui_installer::{run_installer_or_uninstaller_gui, WizardMode};
 use crate::gui_studio::run_studio_gui;
 use crate::package::{
-    extract_package_files, read_package_from_exe, PackageManifest, UninstallReceipt,
+    extract_package_files_with_context, read_package_from_exe, PackageManifest, UninstallReceipt,
     UNINSTALL_DATA_FILE,
 };
 use crate::win32_ops::{
-    detect_existing_installation, discover_application_services, expand_install_path,
-    is_current_process_elevated, query_service_state, run_demo_app_greeting, to_wide,
+    detect_existing_installation, discover_application_services, execute_uninstall_steps,
+    expand_install_path, is_current_process_elevated, query_service_state, quote_windows_arg,
+    run_demo_app_greeting, schedule_self_delete, to_wide,
 };
 use std::env;
 use std::fs;
@@ -118,7 +119,7 @@ fn relaunch_self_elevated(args: &[String]) -> bool {
     params.push("--elevated-installer".to_string());
     let params = params
         .iter()
-        .map(|arg| format!("\"{}\"", arg.replace('"', "")))
+        .map(|arg| quote_windows_arg(arg))
         .collect::<Vec<_>>()
         .join(" ");
     let verb = to_wide("runas");
@@ -138,12 +139,13 @@ fn relaunch_self_elevated(args: &[String]) -> bool {
 }
 
 fn try_load_uninstaller_receipt(exe_path: &Path, args: &[String]) -> Option<UninstallReceipt> {
-    // 1. Explicit `--uninstall [dir]` CLI flag
+    // 1. Explicit `--uninstall [dir]` CLI flag (ignore following flag tokens like `--quiet` or `/S`)
     if let Some(pos) = args.iter().position(|a| a == "--uninstall") {
-        let dir = if let Some(dir_arg) = args.get(pos + 1) {
-            PathBuf::from(dir_arg)
-        } else {
-            exe_path.parent()?.to_path_buf()
+        let dir = match args.get(pos + 1) {
+            Some(dir_arg) if !dir_arg.starts_with('-') && !dir_arg.starts_with('/') => {
+                PathBuf::from(dir_arg)
+            }
+            _ => exe_path.parent()?.to_path_buf(),
         };
         let dat_path = dir.join(UNINSTALL_DATA_FILE);
         if let Ok(bytes) = fs::read(&dat_path) {
@@ -200,6 +202,14 @@ fn main() {
 
     // Check if running in Uninstaller mode
     if let Some(receipt) = try_load_uninstaller_receipt(&current_exe, &args) {
+        let quiet = args
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("--quiet") || a.eq_ignore_ascii_case("/s"));
+        if quiet {
+            let _ = execute_uninstall_steps(&receipt);
+            schedule_self_delete(&current_exe, Path::new(&receipt.install_dir));
+            return;
+        }
         if let Err(e) = run_installer_or_uninstaller_gui(WizardMode::Uninstaller {
             uninstaller_exe: current_exe,
             receipt,
@@ -210,12 +220,20 @@ fn main() {
     }
 
     // Check if this executable has an attached NyanSetup Installer payload
-    if let Ok(Some((_footer, manifest))) = read_package_from_exe(&current_exe) {
+    if let Ok(Some((footer, manifest))) = read_package_from_exe(&current_exe) {
         // Optional headless extraction for automated verification: `Setup.exe --extract-to <dir>`
         if let Some(pos) = args.iter().position(|a| a == "--extract-to") {
             attach_parent_console();
             if let Some(target_dir) = args.get(pos + 1) {
-                match extract_package_files(&current_exe, &manifest, Path::new(target_dir), true, None) {
+                match extract_package_files_with_context(
+                    &current_exe,
+                    &manifest,
+                    Path::new(target_dir),
+                    true,
+                    None,
+                    Some(footer),
+                    Vec::new(),
+                ) {
                     Ok(files) => {
                         println!(
                             "[OK] Extracted {} files to {}",
@@ -252,6 +270,7 @@ fn main() {
         // Launch Material Design Installer Wizard GUI
         if let Err(e) = run_installer_or_uninstaller_gui(WizardMode::Installer {
             installer_exe: current_exe,
+            footer: Some(footer),
             manifest,
         }) {
             show_error_box("安装向导启动失败", &e);

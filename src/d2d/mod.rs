@@ -12,29 +12,27 @@ pub use primitives::*;
 pub use widgets::*;
 
 use crate::win32_ops::to_wide;
-use material_icons::FONT as MATERIAL_ICONS_FONT;
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
-use windows::core::{Interface, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
-    IDWriteInMemoryFontFileLoader, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_LINE_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_NONE,
     DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
@@ -46,11 +44,20 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
+pub(crate) struct CustomIconCacheEntry {
+    pub path: String,
+    pub file_len: u64,
+    pub modified_nanos: u128,
+    pub size: u32,
+    pub bitmap: Option<(ID2D1Bitmap, f32)>,
+}
+
 pub struct D2DRenderer {
     pub d2d_factory: ID2D1Factory,
     pub dwrite_factory: IDWriteFactory,
     pub target: Option<ID2D1DCRenderTarget>,
     pub brush: Option<ID2D1SolidColorBrush>,
+    pub round_stroke_style: Option<ID2D1StrokeStyle>,
     pub mem_dc: HDC,
     pub dib_bitmap: HBITMAP,
     pub old_obj: HGDIOBJ,
@@ -65,23 +72,21 @@ pub struct D2DRenderer {
     pub font_caption: IDWriteTextFormat,
     pub font_small: IDWriteTextFormat,
     pub font_mono: IDWriteTextFormat,
-    pub font_material_icon: Option<IDWriteTextFormat>,
-    icon_font_loader: Option<IDWriteInMemoryFontFileLoader>,
     pub dpi_scale: f32,
     pub(crate) icon_cache: RefCell<Vec<(u32, ID2D1Bitmap, f32)>>,
+    pub(crate) custom_icon_cache: RefCell<Option<CustomIconCacheEntry>>,
+    pub(crate) vector_icon_cache: RefCell<[Option<ID2D1PathGeometry>; VECTOR_ICON_COUNT]>,
 }
 
 impl Drop for D2DRenderer {
     fn drop(&mut self) {
+        // Release D2D resources bound to `mem_dc` BEFORE deleting the DIB and memory DC.
+        self.discard_target();
         self.free_dib();
         unsafe {
-            if let Some(ref loader) = self.icon_font_loader {
-                if let Ok(factory5) = self.dwrite_factory.cast::<IDWriteFactory5>() {
-                    let _ = factory5.UnregisterFontFileLoader(loader);
-                }
-            }
             if !self.mem_dc.0.is_null() {
                 let _ = DeleteDC(self.mem_dc);
+                self.mem_dc = HDC::default();
             }
         }
     }
@@ -125,67 +130,25 @@ impl D2DRenderer {
             let font_small = create_fmt("Microsoft YaHei UI", 10.2, DWRITE_FONT_WEIGHT_REGULAR)?;
             let font_mono = create_fmt("Consolas", 12.0, DWRITE_FONT_WEIGHT_REGULAR)?;
 
-            // Load embedded MaterialIcons-Regular.ttf from the `material-icons` crate into DirectWrite
-            let mut icon_font_loader: Option<IDWriteInMemoryFontFileLoader> = None;
-            let mut font_material_icon: Option<IDWriteTextFormat> = None;
-            if let Ok(factory5) = dwrite_factory.cast::<IDWriteFactory5>() {
-                if let Ok(loader) = factory5.CreateInMemoryFontFileLoader() {
-                    if factory5.RegisterFontFileLoader(&loader).is_ok() {
-                        if let Ok(font_file) = loader.CreateInMemoryFontFileReference(
-                            &factory5,
-                            MATERIAL_ICONS_FONT.as_ptr() as *const _,
-                            MATERIAL_ICONS_FONT.len() as u32,
-                            None,
-                        ) {
-                            if let Ok(builder) = factory5.CreateFontSetBuilder() {
-                                if builder.AddFontFile(&font_file).is_ok() {
-                                    if let Ok(font_set) = builder.CreateFontSet() {
-                                        if let Ok(collection1) =
-                                            factory5.CreateFontCollectionFromFontSet(&font_set)
-                                        {
-                                            if let Ok(collection) =
-                                                collection1.cast::<IDWriteFontCollection>()
-                                            {
-                                                let fam_w = to_wide("Material Icons");
-                                                let locale_w = to_wide("en-US");
-                                                if let Ok(fmt) = dwrite_factory.CreateTextFormat(
-                                                    PCWSTR(fam_w.as_ptr()),
-                                                    &collection,
-                                                    DWRITE_FONT_WEIGHT_REGULAR,
-                                                    DWRITE_FONT_STYLE_NORMAL,
-                                                    DWRITE_FONT_STRETCH_NORMAL,
-                                                    16.0,
-                                                    PCWSTR(locale_w.as_ptr()),
-                                                ) {
-                                                    let _ = fmt.SetTextAlignment(
-                                                        DWRITE_TEXT_ALIGNMENT_CENTER,
-                                                    );
-                                                    let _ = fmt.SetParagraphAlignment(
-                                                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                                                    );
-                                                    let _ = fmt.SetWordWrapping(
-                                                        DWRITE_WORD_WRAPPING_NO_WRAP,
-                                                    );
-                                                    font_material_icon = Some(fmt);
-                                                    icon_font_loader = Some(loader);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            };
+            let round_stroke_style = d2d_factory.CreateStrokeStyle(&stroke_props, None).ok();
 
             let mem_dc = CreateCompatibleDC(HDC::default());
+            if mem_dc.0.is_null() {
+                return Err("CreateCompatibleDC 失败".to_string());
+            }
 
             Ok(Self {
                 d2d_factory,
                 dwrite_factory,
                 target: None,
                 brush: None,
+                round_stroke_style,
                 mem_dc,
                 dib_bitmap: HBITMAP::default(),
                 old_obj: HGDIOBJ::default(),
@@ -200,10 +163,10 @@ impl D2DRenderer {
                 font_caption,
                 font_small,
                 font_mono,
-                font_material_icon,
-                icon_font_loader,
                 dpi_scale: 1.0,
                 icon_cache: RefCell::new(Vec::new()),
+                custom_icon_cache: RefCell::new(None),
+                vector_icon_cache: RefCell::new(std::array::from_fn(|_| None)),
             })
         }
     }
@@ -367,6 +330,7 @@ impl D2DRenderer {
     pub fn discard_target(&mut self) {
         self.brush = None;
         self.icon_cache.borrow_mut().clear();
+        *self.custom_icon_cache.borrow_mut() = None;
         self.target = None;
     }
 
@@ -404,7 +368,8 @@ impl D2DRenderer {
         }
     }
 
-    /// Wrap log lines so that any line exceeding `max_width` is split into multiple visual lines.
+    /// Wrap log lines using DirectWrite `IDWriteTextLayout::GetLineMetrics` (O(1) layout per log entry
+    /// instead of O(N^2) character-by-character text measurement).
     pub fn wrap_log_lines(
         &self,
         logs: &[String],
@@ -414,23 +379,72 @@ impl D2DRenderer {
         let mut visual_lines = Vec::with_capacity(logs.len());
         let safe_w = (max_width - 6.0).max(80.0);
 
+        unsafe {
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            let no_trim = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_NONE,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let _ = fmt.SetTrimming(&no_trim, None);
+        }
+
+        let mut line_metrics = vec![DWRITE_LINE_METRICS::default(); 8];
         for raw_line in logs {
-            if self.measure_text_width(raw_line, fmt) <= safe_w {
-                visual_lines.push((raw_line.clone(), raw_line.clone()));
+            let wide: Vec<u16> = raw_line.encode_utf16().collect();
+            if wide.is_empty() {
+                visual_lines.push((raw_line.clone(), String::new()));
                 continue;
             }
-
-            let mut current = String::new();
-            for ch in raw_line.chars() {
-                current.push(ch);
-                if self.measure_text_width(&current, fmt) > safe_w && current.chars().count() > 4 {
-                    let popped = current.pop().unwrap();
-                    visual_lines.push((raw_line.clone(), current));
-                    current = format!("    {}", popped);
+            let wrapped_ok = unsafe {
+                if let Ok(layout) =
+                    self.dwrite_factory
+                        .CreateTextLayout(&wide, fmt, safe_w, 10_000.0)
+                {
+                    let mut actual_count = 0u32;
+                    let _ = layout.GetLineMetrics(None, &mut actual_count);
+                    if actual_count <= 1 {
+                        visual_lines.push((raw_line.clone(), raw_line.clone()));
+                        true
+                    } else {
+                        if (actual_count as usize) > line_metrics.len() {
+                            line_metrics.resize(actual_count as usize, DWRITE_LINE_METRICS::default());
+                        }
+                        if layout
+                            .GetLineMetrics(
+                                Some(&mut line_metrics[..actual_count as usize]),
+                                &mut actual_count,
+                            )
+                            .is_ok()
+                        {
+                            let mut offset = 0usize;
+                            for (line_idx, lm) in
+                                line_metrics[..actual_count as usize].iter().enumerate()
+                            {
+                                let len = (lm.length as usize).min(wide.len().saturating_sub(offset));
+                                let seg = String::from_utf16_lossy(&wide[offset..offset + len])
+                                    .trim_end_matches(['\r', '\n'])
+                                    .to_string();
+                                let display = if line_idx == 0 {
+                                    seg
+                                } else {
+                                    format!("    {}", seg)
+                                };
+                                visual_lines.push((raw_line.clone(), display));
+                                offset += len;
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                } else {
+                    false
                 }
-            }
-            if !current.is_empty() {
-                visual_lines.push((raw_line.clone(), current));
+            };
+            if !wrapped_ok {
+                visual_lines.push((raw_line.clone(), raw_line.clone()));
             }
         }
         visual_lines
@@ -485,19 +499,12 @@ impl D2DRenderer {
 
     pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, stroke: f32, color: D2D1_COLOR_F) {
         unsafe {
-            let props = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                lineJoin: D2D1_LINE_JOIN_ROUND,
-                ..Default::default()
-            };
-            let style = self.d2d_factory.CreateStrokeStyle(&props, None).ok();
             self.rt().DrawLine(
                 D2D_POINT_2F { x: x1, y: y1 },
                 D2D_POINT_2F { x: x2, y: y2 },
                 self.brush(color),
                 stroke,
-                style.as_ref(),
+                self.round_stroke_style.as_ref(),
             );
         }
     }
@@ -516,7 +523,7 @@ impl D2DRenderer {
         let mut low = 0usize;
         let mut high = char_indices.len();
         while low < high {
-            let mid = (low + high + 1) / 2;
+            let mid = (low + high).div_ceil(2);
             let byte_end = char_indices.get(mid).copied().unwrap_or(text.len());
             let candidate = format!("{}{}", &text[..byte_end], ellipsis);
             if self.measure_text_width(&candidate, fmt) <= limit {
@@ -574,6 +581,7 @@ impl D2DRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &self,
         text: &str,
@@ -586,26 +594,40 @@ impl D2DRenderer {
     ) {
         unsafe {
             let mut active_fmt = fmt;
+            let mut measured_w: Option<f32> = None;
             if !wrap && rect.w > 8.0 {
                 if std::ptr::eq(fmt, &self.font_body) || std::ptr::eq(fmt, &self.font_body_bold) {
-                    if self.measure_text_width(text, fmt) > rect.w - 1.0 {
+                    let w0 = self.measure_text_width(text, fmt);
+                    if w0 > rect.w - 1.0 {
                         active_fmt = &self.font_caption;
-                        if self.measure_text_width(text, active_fmt) > rect.w - 1.0 {
+                        let w1 = self.measure_text_width(text, active_fmt);
+                        if w1 > rect.w - 1.0 {
                             active_fmt = &self.font_small;
+                            measured_w = Some(self.measure_text_width(text, active_fmt));
+                        } else {
+                            measured_w = Some(w1);
                         }
+                    } else {
+                        measured_w = Some(w0);
                     }
-                } else if std::ptr::eq(fmt, &self.font_caption)
-                    && self.measure_text_width(text, fmt) > rect.w - 1.0
-                {
-                    active_fmt = &self.font_small;
+                } else if std::ptr::eq(fmt, &self.font_caption) {
+                    let w0 = self.measure_text_width(text, fmt);
+                    if w0 > rect.w - 1.0 {
+                        active_fmt = &self.font_small;
+                        measured_w = Some(self.measure_text_width(text, active_fmt));
+                    } else {
+                        measured_w = Some(w0);
+                    }
                 }
             }
 
-            let display_cow = if !wrap
-                && rect.w > 8.0
-                && self.measure_text_width(text, active_fmt) > rect.w - 1.0
-            {
-                std::borrow::Cow::Owned(self.ellipsize_text(text, active_fmt, rect.w))
+            let display_cow = if !wrap && rect.w > 8.0 {
+                let w = measured_w.unwrap_or_else(|| self.measure_text_width(text, active_fmt));
+                if w > rect.w - 1.0 {
+                    std::borrow::Cow::Owned(self.ellipsize_text(text, active_fmt, rect.w))
+                } else {
+                    std::borrow::Cow::Borrowed(text)
+                }
             } else {
                 std::borrow::Cow::Borrowed(text)
             };

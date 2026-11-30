@@ -31,7 +31,8 @@ pub fn run_dump_ui_snapshots(current_exe: &Path, args: &[String]) {
             (StudioTab::Metadata, "studio_tab1_metadata.bmp"),
             (StudioTab::FilesAndPaths, "studio_tab2_files.bmp"),
             (StudioTab::OptionsAndLicense, "studio_tab3_options.bmp"),
-            (StudioTab::BuildAndTest, "studio_tab4_build.bmp"),
+            (StudioTab::Prerequisites, "studio_tab4_prereq.bmp"),
+            (StudioTab::BuildAndTest, "studio_tab5_build.bmp"),
         ] {
             studio.active_tab = tab;
             studio.draw();
@@ -114,8 +115,10 @@ pub fn run_cli_build_demo(current_exe: &Path, args: &[String]) {
         .unwrap_or_else(|| cwd.join("dist").join("NyanStudioApp_Setup.exe"));
     match create_demo_app_directory(&cwd) {
         Ok((demo_src, main_exe)) => {
-            let mut cfg = PackageConfig::default();
-            cfg.main_exe = main_exe;
+            let cfg = PackageConfig {
+                main_exe,
+                ..Default::default()
+            };
             match build_installer_package(current_exe, &demo_src, &out_exe, &cfg, None) {
                 Ok((count, raw_sz, final_sz)) => {
                     println!(
@@ -146,8 +149,10 @@ pub fn run_cli_init_config(args: &[String]) {
         .get(2)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("package.json"));
-    let mut sample_cfg = PackageConfig::default();
-    sample_cfg.prerequisites = vec![PrerequisiteRule::preset_vc_redist_x64()];
+    let sample_cfg = PackageConfig {
+        prerequisites: vec![PrerequisiteRule::preset_vc_redist_x64()],
+        ..Default::default()
+    };
     let template = serde_json::json!({
         "source_dir": "./build_output",
         "output_exe": "./dist/NyanStudioApp_Setup.exe",
@@ -279,38 +284,46 @@ pub fn run_cli_pack(current_exe: &Path, args: &[String]) {
             .position(|a| a == "--output" || a == "-o")
             .and_then(|p| args.get(p + 1))
             .cloned();
-        if let Some(pos) = args.iter().position(|a| a == "--icon") {
-            if let Some(ico) = args.get(pos + 1) {
-                parsed_cfg.installer_icon = Some(ico.clone());
-            }
-        }
+        let cli_icon = args
+            .iter()
+            .position(|a| a == "--icon")
+            .and_then(|p| args.get(p + 1))
+            .cloned();
 
-        let resolve_rel = |raw: &str| -> PathBuf {
+        // Paths declared inside the JSON config resolve consistently relative to the config file's directory;
+        // explicit CLI override flags (`--source`, `--output`, `--icon`) resolve relative to CWD.
+        let resolve_from_cfg = |raw: &str| -> PathBuf {
             let p = PathBuf::from(raw);
-            if p.is_absolute() || p.exists() {
+            if p.is_absolute() {
                 p
             } else {
-                let rel_to_cfg = cfg_base_dir.join(&p);
-                if rel_to_cfg.exists() || !p.starts_with(".") {
-                    rel_to_cfg
-                } else {
-                    p
-                }
+                cfg_base_dir.join(p)
             }
         };
 
-        let Some(src_raw) = cli_source.or(json_source_dir) else {
+        let src_path = if let Some(s) = cli_source {
+            PathBuf::from(s)
+        } else if let Some(s) = json_source_dir {
+            resolve_from_cfg(&s)
+        } else {
             eprintln!("[ERROR] 配置文件缺少 `source_dir` 字段，且未通过 `--source <dir>` 指定源目录");
             std::process::exit(1);
         };
-        let Some(out_raw) = cli_output.or(json_output_exe) else {
+
+        let out_path = if let Some(o) = cli_output {
+            PathBuf::from(o)
+        } else if let Some(o) = json_output_exe {
+            resolve_from_cfg(&o)
+        } else {
             eprintln!("[ERROR] 配置文件缺少 `output_exe` 字段，且未通过 `--output <exe>` 指定输出安装包路径");
             std::process::exit(1);
         };
 
-        if let Some(ref ico_str) = parsed_cfg.installer_icon.clone() {
+        if let Some(ico) = cli_icon {
+            parsed_cfg.installer_icon = Some(ico);
+        } else if let Some(ref ico_str) = parsed_cfg.installer_icon.clone() {
             if !ico_str.trim().is_empty() {
-                let resolved_ico = resolve_rel(ico_str.trim());
+                let resolved_ico = resolve_from_cfg(ico_str.trim());
                 parsed_cfg.installer_icon = Some(resolved_ico.to_string_lossy().to_string());
             }
         }
@@ -322,7 +335,7 @@ pub fn run_cli_pack(current_exe: &Path, args: &[String]) {
             } = rule.action
             {
                 if !source_file.trim().is_empty() {
-                    let resolved_redist = resolve_rel(source_file.trim());
+                    let resolved_redist = resolve_from_cfg(source_file.trim());
                     if resolved_redist.is_file() {
                         *source_file = resolved_redist.to_string_lossy().to_string();
                     }
@@ -330,7 +343,7 @@ pub fn run_cli_pack(current_exe: &Path, args: &[String]) {
             }
         }
 
-        (resolve_rel(&src_raw), resolve_rel(&out_raw), parsed_cfg)
+        (src_path, out_path, parsed_cfg)
     } else {
         // Mode B: Positional CLI quick pack:
         //   nyan-setup.exe pack <source_dir> <output_exe> [app_name] [version] [main_exe] [--icon <ico>]
@@ -390,6 +403,22 @@ pub fn run_cli_pack(current_exe: &Path, args: &[String]) {
     }
 }
 
+fn print_cli_help() {
+    println!(
+        "Nyan Setup v{} — Lightweight Windows Installer Builder & Self-Extracting Wizard\n\n\
+         Usage:\n\
+         \x20 nyan-setup.exe                                  Launch Nyan Setup Studio GUI\n\
+         \x20 nyan-setup.exe init-config [out.json]           Generate a sample package.json config\n\
+         \x20 nyan-setup.exe pack --config <file.json> [--source <dir>] [--output <exe>] [--icon <ico>]\n\
+         \x20 nyan-setup.exe pack <src_dir> <out.exe> [app_name] [version] [main_exe] [--icon <ico>]\n\
+         \x20 nyan-setup.exe build-demo [out.exe]             Build a standalone demo installer\n\
+         \x20 nyan-setup.exe --dump-ui [out_dir]              Export Studio & Wizard UI BMP snapshots\n\
+         \x20 nyan-setup.exe --version | -V                   Print version information\n\
+         \x20 nyan-setup.exe --help    | -h                   Print this help message",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 /// Dispatches CLI subcommands. Returns `true` if a CLI command was matched and processed.
 pub fn handle_cli_subcommands(current_exe: &Path, args: &[String]) -> bool {
     if args.len() <= 1 {
@@ -397,6 +426,16 @@ pub fn handle_cli_subcommands(current_exe: &Path, args: &[String]) -> bool {
     }
 
     match args[1].as_str() {
+        "--help" | "-h" | "help" => {
+            attach_parent_console();
+            print_cli_help();
+            true
+        }
+        "--version" | "-V" => {
+            attach_parent_console();
+            println!("nyan-setup {}", env!("CARGO_PKG_VERSION"));
+            true
+        }
         "--dump-ui" => {
             run_dump_ui_snapshots(current_exe, args);
             true
@@ -413,6 +452,13 @@ pub fn handle_cli_subcommands(current_exe: &Path, args: &[String]) -> bool {
             run_cli_pack(current_exe, args);
             true
         }
-        _ => false,
+        unknown => {
+            attach_parent_console();
+            eprintln!(
+                "[ERROR] 未知参数或子命令: `{}`\n运行 `nyan-setup.exe --help` 查看可用命令。",
+                unknown
+            );
+            std::process::exit(1);
+        }
     }
 }

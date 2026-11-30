@@ -217,7 +217,7 @@ impl StudioWindowState {
         );
 
         let info_rows = [
-            "渲染引擎: Direct2D 硬件加速",
+            "渲染引擎: Direct2D + DirectWrite",
             "运行库: 静态链接 CRT",
             "压缩流: LZMA2 固实 + BCJ",
             "卸载器: 自动生成 unins000",
@@ -1010,11 +1010,22 @@ impl StudioWindowState {
         self.renderer
             .draw_rounded_rect(log_box, 10.0, 1.0, pal.outline_subtle);
 
-        let wrapped_logs = self.renderer.wrap_log_lines(
-            &self.build_logs,
-            &self.renderer.font_mono,
-            log_box.w - 28.0,
-        );
+        let wrap_w = log_box.w - 28.0;
+        let wrap_w_key = wrap_w.round() as i32;
+        {
+            let mut cache = self.wrapped_build_logs_cache.borrow_mut();
+            if cache.0 != self.build_logs.len() || cache.1 != wrap_w_key {
+                cache.2 = self.renderer.wrap_log_lines(
+                    &self.build_logs,
+                    &self.renderer.font_mono,
+                    wrap_w,
+                );
+                cache.0 = self.build_logs.len();
+                cache.1 = wrap_w_key;
+            }
+        }
+        let wrapped_cache = self.wrapped_build_logs_cache.borrow();
+        let wrapped_logs = &wrapped_cache.2;
         let max_logs = 10usize;
         let skip = wrapped_logs.len().saturating_sub(max_logs);
         let log_clip = log_box.inset(8.0, 6.0);

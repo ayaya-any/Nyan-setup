@@ -1,8 +1,7 @@
 use super::{InstallerWindowState, WizardMode, WizardStep};
 use crate::d2d::{rgba, D2DRenderer, MaterialPalette, RectF, ThemeMode};
 use crate::win32_ops::{
-    execute_uninstall_steps, get_clipboard_text, pick_folder_dialog, schedule_self_delete,
-    set_clipboard_text, shell_open,
+    get_clipboard_text, pick_folder_dialog, set_clipboard_text, shell_open,
 };
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -11,7 +10,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostQuitMessage, SendMessageW, ShowWindow, HTCAPTION, SW_MINIMIZE, WM_NCLBUTTONDOWN,
+    DestroyWindow, SendMessageW, ShowWindow, HTCAPTION, SW_MINIMIZE, WM_NCLBUTTONDOWN,
 };
 
 impl InstallerWindowState {
@@ -38,17 +37,8 @@ impl InstallerWindowState {
         }
         if D2DRenderer::header_close_rect(w).contains(x, y) {
             if !self.is_working {
-                if self.uninstall_done {
-                    if let WizardMode::Uninstaller {
-                        ref uninstaller_exe,
-                        ref receipt,
-                    } = self.mode
-                    {
-                        schedule_self_delete(uninstaller_exe, Path::new(&receipt.install_dir));
-                    }
-                }
                 unsafe {
-                    PostQuitMessage(0);
+                    let _ = DestroyWindow(self.hwnd);
                 }
             }
             return;
@@ -74,35 +64,21 @@ impl InstallerWindowState {
             }
             let card = RectF::new(18.0, 52.0, w - 36.0, h - 68.0);
             let btn_y = card.y + card.h - 50.0;
-            if !self.uninstall_done {
+            if !self.uninstall_done && !self.is_working {
                 let btn_cancel = RectF::new(card.x + card.w - 316.0, btn_y, 120.0, 38.0);
                 let btn_unins = RectF::new(card.x + card.w - 184.0, btn_y, 158.0, 38.0);
                 if btn_cancel.contains(x, y) {
                     unsafe {
-                        PostQuitMessage(0);
+                        let _ = DestroyWindow(self.hwnd);
                     }
                 } else if btn_unins.contains(x, y) {
-                    if let WizardMode::Uninstaller { ref receipt, .. } = self.mode {
-                        self.logs = execute_uninstall_steps(receipt);
-                        self.log_scroll_x = 0.0;
-                        self.log_scroll_y = 0.0;
-                        self.log_auto_scroll = true;
-                        self.uninstall_done = true;
-                        self.invalidate();
-                    }
+                    self.start_uninstallation();
                 }
-            } else {
+            } else if self.uninstall_done {
                 let btn_close = RectF::new(card.x + card.w - 184.0, btn_y, 158.0, 38.0);
                 if btn_close.contains(x, y) {
-                    if let WizardMode::Uninstaller {
-                        ref uninstaller_exe,
-                        ref receipt,
-                    } = self.mode
-                    {
-                        schedule_self_delete(uninstaller_exe, Path::new(&receipt.install_dir));
-                    }
                     unsafe {
-                        PostQuitMessage(0);
+                        let _ = DestroyWindow(self.hwnd);
                     }
                 }
             }
@@ -252,7 +228,7 @@ impl InstallerWindowState {
             }
             WizardStep::Completed => {
                 let cx = card.x + card.w * 0.5;
-                let chk_launch = RectF::new(cx - 170.0, card.y + 206.0, 340.0, 42.0);
+                let chk_launch = RectF::new(cx - 210.0, card.y + 206.0, 420.0, 44.0);
                 let btn_open_folder = RectF::new(card.x + card.w - 332.0, btn_y, 136.0, 38.0);
                 let btn_finish = RectF::new(card.x + card.w - 184.0, btn_y, 158.0, 38.0);
 
@@ -274,7 +250,7 @@ impl InstallerWindowState {
                         }
                     }
                     unsafe {
-                        PostQuitMessage(0);
+                        let _ = DestroyWindow(self.hwnd);
                     }
                 }
             }
@@ -336,7 +312,7 @@ impl InstallerWindowState {
         }
         self.text_input.insert_char(&mut self.install_dir_input, ch);
         self.caret_visible = true;
-        self.refresh_disk_space();
+        self.schedule_path_refresh();
         self.invalidate();
     }
 
@@ -369,7 +345,7 @@ impl InstallerWindowState {
                         self.text_input
                             .delete_selection(&mut self.install_dir_input);
                         self.caret_visible = true;
-                        self.refresh_disk_space();
+                        self.schedule_path_refresh();
                         self.invalidate();
                     }
                     return;
@@ -380,7 +356,7 @@ impl InstallerWindowState {
                         self.text_input
                             .insert_str(&mut self.install_dir_input, line);
                         self.caret_visible = true;
-                        self.refresh_disk_space();
+                        self.schedule_path_refresh();
                         self.invalidate();
                     }
                     return;
@@ -417,13 +393,13 @@ impl InstallerWindowState {
             x if x == VK_BACK.0 => {
                 self.text_input.backspace(&mut self.install_dir_input);
                 self.caret_visible = true;
-                self.refresh_disk_space();
+                self.schedule_path_refresh();
                 self.invalidate();
             }
             x if x == VK_DELETE.0 => {
                 self.text_input.delete_forward(&mut self.install_dir_input);
                 self.caret_visible = true;
-                self.refresh_disk_space();
+                self.schedule_path_refresh();
                 self.invalidate();
             }
             x if x == VK_ESCAPE.0 || x == VK_RETURN.0 => {

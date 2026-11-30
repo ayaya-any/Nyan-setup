@@ -101,6 +101,18 @@ pub fn is_file_locked(path: &Path) -> bool {
     }
 }
 
+fn is_binary_lock_candidate(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "exe" | "dll" | "sys" | "ocx" | "pyd" | "node" | "cpl" | "drv"
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// Collect all existing files inside `target_install_dir` (from `candidate_files` and directory scan)
 /// that are currently locked by a process.
 fn collect_locked_files_in_dir(
@@ -113,24 +125,22 @@ fn collect_locked_files_in_dir(
     }
 
     for rel in candidate_files {
-        let clean: PathBuf = rel
-            .split(['\\', '/'])
-            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-            .collect();
-        if clean.as_os_str().is_empty() {
+        let Ok(clean) = crate::package::sanitize_relative_path(rel) else {
             continue;
-        }
+        };
         let full = target_install_dir.join(clean);
         if full.is_file() && !candidates.contains(&full) {
             candidates.push(full);
         }
     }
 
-    // Also scan existing files inside `target_install_dir` (e.g. .dll, .exe, .sys, .ocx, .pyd)
+    // Also scan existing binary files (`.exe`/`.dll`/`.sys`/`.ocx`/`.pyd`/`.node`) inside
+    // `target_install_dir` so large asset directories don't exhaust the scan cap on static files.
     let mut stack = vec![target_install_dir.to_path_buf()];
-    let mut scanned = 0usize;
+    let mut scanned_bins = 0usize;
+    let mut scanned_other = 0usize;
     while let Some(dir) = stack.pop() {
-        if scanned >= 512 {
+        if scanned_bins >= 512 {
             break;
         }
         if let Ok(entries) = fs::read_dir(&dir) {
@@ -139,7 +149,6 @@ fn collect_locked_files_in_dir(
                 if p.is_dir() {
                     stack.push(p);
                 } else if p.is_file() {
-                    scanned += 1;
                     let fname_lower = p
                         .file_name()
                         .map(|n| n.to_string_lossy().to_ascii_lowercase())
@@ -147,10 +156,18 @@ fn collect_locked_files_in_dir(
                     if fname_lower == UNINSTALL_EXE_FILE || fname_lower == UNINSTALL_DATA_FILE {
                         continue;
                     }
+                    let is_bin = is_binary_lock_candidate(&p);
+                    if is_bin {
+                        scanned_bins += 1;
+                    } else if scanned_other < 128 {
+                        scanned_other += 1;
+                    } else {
+                        continue;
+                    }
                     if !candidates.contains(&p) {
                         candidates.push(p);
                     }
-                    if scanned >= 512 {
+                    if scanned_bins >= 512 {
                         break;
                     }
                 }
@@ -185,15 +202,10 @@ fn query_process_full_path(pid: u32) -> Option<String> {
     }
 }
 
-/// Use Windows Restart Manager (`Rstrtmgr.dll`) to identify all processes holding locks or image mappings
-/// on `locked_files` (including external processes outside `target_install_dir` that loaded a `.dll`).
-pub(crate) fn query_restart_manager_locking_processes(
-    locked_files: &[PathBuf],
-    self_pid: u32,
-) -> Vec<(u32, String)> {
-    let mut results = Vec::new();
+/// Shared Windows Restart Manager (`Rstrtmgr.dll`) session query returning raw `RmProcessInfo` records.
+fn query_restart_manager_raw(locked_files: &[PathBuf]) -> Vec<RmProcessInfo> {
     if locked_files.is_empty() {
-        return results;
+        return Vec::new();
     }
 
     let wide_paths: Vec<Vec<u16>> = locked_files
@@ -206,9 +218,10 @@ pub(crate) fn query_restart_manager_locking_processes(
         let mut session: u32 = 0;
         let mut session_key = [0u16; 64];
         if RmStartSession(&mut session, 0, session_key.as_mut_ptr()) != 0 {
-            return results;
+            return Vec::new();
         }
 
+        let mut result = Vec::new();
         if RmRegisterResources(
             session,
             ptrs.len() as u32,
@@ -224,17 +237,9 @@ pub(crate) fn query_restart_manager_locking_processes(
             let mut reboot_reasons: u32 = 0;
             let mut infos = vec![RmProcessInfo::default(); count as usize];
 
-            let mut status = RmGetList(
-                session,
-                &mut needed,
-                &mut count,
-                infos.as_mut_ptr(),
-                &mut reboot_reasons,
-            );
-            // 234 == ERROR_MORE_DATA
-            if status == 234 && needed > count {
-                count = needed;
-                infos.resize(count as usize, RmProcessInfo::default());
+            // Retry up to 3 times if concurrent process changes trigger ERROR_MORE_DATA (234).
+            let mut status = 0u32;
+            for _ in 0..3 {
                 status = RmGetList(
                     session,
                     &mut needed,
@@ -242,55 +247,63 @@ pub(crate) fn query_restart_manager_locking_processes(
                     infos.as_mut_ptr(),
                     &mut reboot_reasons,
                 );
+                if status == 234 && needed > 0 {
+                    count = needed.max(count + 8);
+                    infos.resize(count as usize, RmProcessInfo::default());
+                } else {
+                    break;
+                }
             }
 
             if status == 0 {
-                for info in infos.iter().take(count as usize) {
-                    let pid = info.process.dw_process_id;
-                    if pid == 0 || pid == 4 || pid == self_pid {
-                        continue;
-                    }
-                    let svc_end = info
-                        .str_service_short_name
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(info.str_service_short_name.len());
-                    let svc_short =
-                        String::from_utf16_lossy(&info.str_service_short_name[..svc_end])
-                            .trim()
-                            .to_string();
-
-                    let mut exe_name = if let Some(full_path) = query_process_full_path(pid) {
-                        Path::new(&full_path)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or(full_path)
-                    } else {
-                        let end = info
-                            .str_app_name
-                            .iter()
-                            .position(|&c| c == 0)
-                            .unwrap_or(info.str_app_name.len());
-                        let app_str = String::from_utf16_lossy(&info.str_app_name[..end]);
-                        if app_str.is_empty() {
-                            format!("PID_{}", pid)
-                        } else {
-                            app_str
-                        }
-                    };
-                    if !svc_short.is_empty() {
-                        exe_name = format!("{} [服务: {}]", exe_name, svc_short);
-                    }
-                    if !results.iter().any(|(p, _)| *p == pid) {
-                        results.push((pid, exe_name));
-                    }
-                }
+                infos.truncate(count as usize);
+                result = infos;
             }
         }
 
         let _ = RmEndSession(session);
+        result
     }
+}
 
+fn utf16_field_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+/// Use Windows Restart Manager (`Rstrtmgr.dll`) to identify all processes holding locks or image mappings
+/// on `locked_files` (including external processes outside `target_install_dir` that loaded a `.dll`).
+pub(crate) fn query_restart_manager_locking_processes(
+    locked_files: &[PathBuf],
+    self_pid: u32,
+) -> Vec<(u32, String)> {
+    let mut results = Vec::new();
+    for info in query_restart_manager_raw(locked_files) {
+        let pid = info.process.dw_process_id;
+        if pid == 0 || pid == 4 || pid == self_pid {
+            continue;
+        }
+        let svc_short = utf16_field_to_string(&info.str_service_short_name);
+        let mut exe_name = if let Some(full_path) = query_process_full_path(pid) {
+            Path::new(&full_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or(full_path)
+        } else {
+            let app_str = utf16_field_to_string(&info.str_app_name);
+            if app_str.is_empty() {
+                format!("PID_{}", pid)
+            } else {
+                app_str
+            }
+        };
+        if !svc_short.is_empty() {
+            exe_name = format!("{} [服务: {}]", exe_name, svc_short);
+        }
+        if !results.iter().any(|(p, _)| *p == pid) {
+            results.push((pid, exe_name));
+        }
+    }
     results
 }
 
@@ -302,90 +315,26 @@ pub(crate) fn query_restart_manager_locking_services(
 ) -> Vec<String> {
     let mut services = Vec::new();
     let locked_files = collect_locked_files_in_dir(target_install_dir, candidate_files);
-    if locked_files.is_empty() {
-        return services;
-    }
-
-    let wide_paths: Vec<Vec<u16>> = locked_files
-        .iter()
-        .map(|p| to_wide(&p.to_string_lossy()))
-        .collect();
-    let ptrs: Vec<*const u16> = wide_paths.iter().map(|w| w.as_ptr()).collect();
-
-    unsafe {
-        let mut session: u32 = 0;
-        let mut session_key = [0u16; 64];
-        if RmStartSession(&mut session, 0, session_key.as_mut_ptr()) != 0 {
-            return services;
-        }
-
-        if RmRegisterResources(
-            session,
-            ptrs.len() as u32,
-            ptrs.as_ptr(),
-            0,
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-        ) == 0
+    for info in query_restart_manager_raw(&locked_files) {
+        let svc_short = utf16_field_to_string(&info.str_service_short_name);
+        if !svc_short.is_empty()
+            && !services
+                .iter()
+                .any(|s: &String| s.eq_ignore_ascii_case(&svc_short))
         {
-            let mut needed: u32 = 0;
-            let mut count: u32 = 16;
-            let mut reboot_reasons: u32 = 0;
-            let mut infos = vec![RmProcessInfo::default(); count as usize];
-
-            let mut status = RmGetList(
-                session,
-                &mut needed,
-                &mut count,
-                infos.as_mut_ptr(),
-                &mut reboot_reasons,
-            );
-            if status == 234 && needed > count {
-                count = needed;
-                infos.resize(count as usize, RmProcessInfo::default());
-                status = RmGetList(
-                    session,
-                    &mut needed,
-                    &mut count,
-                    infos.as_mut_ptr(),
-                    &mut reboot_reasons,
-                );
-            }
-
-            if status == 0 {
-                for info in infos.iter().take(count as usize) {
-                    let svc_end = info
-                        .str_service_short_name
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(info.str_service_short_name.len());
-                    let svc_short =
-                        String::from_utf16_lossy(&info.str_service_short_name[..svc_end])
-                            .trim()
-                            .to_string();
-                    if !svc_short.is_empty()
-                        && !services
-                            .iter()
-                            .any(|s: &String| s.eq_ignore_ascii_case(&svc_short))
-                    {
-                        services.push(svc_short);
-                    }
-                }
-            }
+            services.push(svc_short);
         }
-
-        let _ = RmEndSession(session);
     }
-
     services
 }
 
 /// Find running processes that actually occupy `target_install_dir`:
+///
 /// 1. If `target_install_dir` does not exist yet (fresh install), returns empty immediately (zero false positives).
 /// 2. Probes existing target files in `target_install_dir` for write/mapping locks and queries Windows Restart Manager (`Rstrtmgr.dll`)
 ///    to catch any process (including external processes loading `.dll`s from `target_install_dir`).
 /// 3. Checks running processes via `QueryFullProcessImageNameW` whose own executable path is strictly inside `target_install_dir\`.
+///
 /// Never returns the current installer/uninstaller process (`GetCurrentProcessId`).
 pub fn find_running_target_processes(
     target_install_dir: &Path,
@@ -401,6 +350,7 @@ pub fn find_running_target_processes(
     let target_dir_norm = target_install_dir
         .to_string_lossy()
         .replace('/', "\\")
+        .trim_start_matches("\\\\?\\")
         .trim_end_matches('\\')
         .to_ascii_lowercase();
     if target_dir_norm.is_empty() {
@@ -452,12 +402,15 @@ pub fn find_running_target_processes(
 
                     if exe_lower != UNINSTALL_EXE_FILE {
                         let matched = if let Some(full_path) = query_process_full_path(pid) {
-                            let full_norm = full_path.replace('/', "\\").to_ascii_lowercase();
+                            let full_norm = full_path
+                                .replace('/', "\\")
+                                .trim_start_matches("\\\\?\\")
+                                .to_ascii_lowercase();
                             full_norm == target_dir_norm || full_norm.starts_with(&target_dir_prefix)
                         } else {
                             // Only fall back to basename match if we cannot query the process path (e.g. elevated process)
                             // AND the corresponding .exe inside `target_install_dir` is confirmed locked on disk.
-                            locked_exe_basenames.iter().any(|w| *w == exe_lower)
+                            locked_exe_basenames.contains(&exe_lower)
                         };
 
                         if matched {
@@ -494,14 +447,13 @@ pub fn find_running_target_processes(
 }
 
 /// Terminate all running target processes found via `find_running_target_processes` and wait for OS file locks to release.
+/// Note: Callers responsible for service lifecycle should invoke `stop_services_for_update` or
+/// `stop_and_delete_application_services` explicitly before calling this so restart lists are preserved.
 pub fn terminate_running_target_processes(
     target_install_dir: &Path,
     exe_names: &[String],
 ) -> Vec<String> {
     let mut logs = Vec::new();
-    let (_, svc_logs) = super::service::stop_services_for_update(target_install_dir, exe_names, &[]);
-    logs.extend(svc_logs);
-
     let targets = find_running_target_processes(target_install_dir, exe_names);
     let mut killed_any = false;
 

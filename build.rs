@@ -46,7 +46,9 @@ fn find_rc_exe() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=.cargo/config.toml");
-    println!("cargo:rerun-if-changed=resources");
+    println!("cargo:rerun-if-changed=resources/app.rc");
+    println!("cargo:rerun-if-changed=resources/app.ico");
+    println!("cargo:rustc-check-cfg=cfg(nyan_embedded_rc_icon)");
 
     let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     if !target_features.split(',').any(|f| f == "crt-static") {
@@ -68,17 +70,39 @@ fn main() {
                 let out_dir = env::var("OUT_DIR").unwrap_or_else(|_| ".".to_string());
                 let res_file = Path::new(&out_dir).join("app.res");
                 // Run inside `resources/` so the .rc can reference the .ico by bare file name.
+                // Force language 0x0409 (en-US) so it matches `RES_LANG` in `src/icon.rs` on all OS locales.
                 let status = Command::new(&rc_exe)
                     .current_dir("resources")
+                    .arg("/nologo")
+                    .arg("/l")
+                    .arg("0x0409")
                     .arg("/fo")
                     .arg(&res_file)
                     .arg("app.rc")
                     .status();
-                if let Ok(st) = status {
-                    if st.success() && res_file.exists() {
+                match status {
+                    Ok(st) if st.success() && res_file.exists() => {
                         println!("cargo:rustc-link-arg={}", res_file.display());
+                        println!("cargo:rustc-cfg=nyan_embedded_rc_icon");
+                    }
+                    Ok(st) => {
+                        println!(
+                            "cargo:warning=rc.exe exited with status {} while compiling resources/app.rc; falling back to embedded icon bytes",
+                            st
+                        );
+                    }
+                    Err(e) => {
+                        println!(
+                            "cargo:warning=Failed to execute rc.exe ({}): {}; falling back to embedded icon bytes",
+                            rc_exe.display(),
+                            e
+                        );
                     }
                 }
+            } else {
+                println!(
+                    "cargo:warning=Windows SDK rc.exe not found; PE file icon will not be embedded and runtime fallback bytes will be used"
+                );
             }
         }
     }

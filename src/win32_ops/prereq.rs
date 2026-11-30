@@ -1,17 +1,16 @@
-use super::registry_clean::bytes_to_u16_vec;
-use super::shell::{shell_open, to_wide};
+use super::registry_clean::decode_reg_utf16;
+use super::shell::{expand_env_strings, shell_open, to_wide};
 use crate::package::{CheckOperator, PrereqCondition, RegArchView, RegHiveRoot};
-use std::env;
 use std::path::Path;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HWND};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD,
-    REG_EXPAND_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE,
+    REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
@@ -19,45 +18,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, IDYES, MB_ICONWARNING, MB_OK, MB_YESNO, SW_SHOWNORMAL,
 };
 
-/// Expand environment variables (`%SystemRoot%`, `%LOCALAPPDATA%`, etc.) and `%INSTALL_DIR%`.
+/// Replace `%INSTALL_DIR%` (ASCII case-insensitive, single-pass to avoid infinite loops and UTF-8 offset bugs)
+/// and expand all Windows environment variables via `ExpandEnvironmentStringsW`.
 pub fn expand_env_and_install_vars(raw: &str, install_dir: Option<&Path>) -> String {
-    let mut result = raw.to_string();
-    if let Some(dir) = install_dir {
+    let with_install = if let Some(dir) = install_dir {
         let dir_str = dir.to_string_lossy();
-        loop {
-            let upper = result.to_uppercase();
-            if let Some(pos) = upper.find("%INSTALL_DIR%") {
-                result.replace_range(pos..pos + "%INSTALL_DIR%".len(), &dir_str);
-            } else {
-                break;
-            }
+        let needle = "%INSTALL_DIR%";
+        let upper = raw.to_ascii_uppercase();
+        let mut out = String::with_capacity(raw.len());
+        let mut cursor = 0usize;
+        while let Some(rel_pos) = upper[cursor..].find(needle) {
+            let match_start = cursor + rel_pos;
+            out.push_str(&raw[cursor..match_start]);
+            out.push_str(&dir_str);
+            cursor = match_start + needle.len();
         }
-    }
+        out.push_str(&raw[cursor..]);
+        out
+    } else {
+        raw.to_string()
+    };
 
-    let known_vars = [
-        "SYSTEMROOT",
-        "WINDIR",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "PROGRAMFILES",
-        "PROGRAMFILES(X86)",
-        "PROGRAMDATA",
-        "USERPROFILE",
-        "TEMP",
-        "TMP",
-        "COMSPEC",
-    ];
-    for var in known_vars {
-        let token = format!("%{}%", var);
-        while let Some(pos) = result.to_uppercase().find(&token) {
-            if let Ok(val) = env::var(var) {
-                result.replace_range(pos..pos + token.len(), &val);
-            } else {
-                break;
-            }
-        }
-    }
-    result
+    expand_env_strings(&with_install)
 }
 
 /// Compare two version strings (`a.b.c.d`) or numbers numerically; fallback to case-insensitive text.
@@ -228,7 +210,7 @@ pub fn evaluate_prereq_condition(cond: &PrereqCondition, install_dir: Option<&Pa
             let mut data_buf = vec![0u8; 2048];
             let mut data_len = data_buf.len() as u32;
 
-            let query_ok = unsafe {
+            let mut status = unsafe {
                 RegQueryValueExW(
                     hkey,
                     val_ptr,
@@ -237,37 +219,60 @@ pub fn evaluate_prereq_condition(cond: &PrereqCondition, install_dir: Option<&Pa
                     Some(data_buf.as_mut_ptr()),
                     Some(&mut data_len),
                 )
-                .is_ok()
             };
+            if status == ERROR_MORE_DATA && data_len > 0 && data_len <= 16 * 1024 * 1024 {
+                data_buf.resize(data_len as usize, 0);
+                status = unsafe {
+                    RegQueryValueExW(
+                        hkey,
+                        val_ptr,
+                        None,
+                        Some(&mut val_type),
+                        Some(data_buf.as_mut_ptr()),
+                        Some(&mut data_len),
+                    )
+                };
+            }
             unsafe {
                 let _ = RegCloseKey(hkey);
             }
 
-            if !query_ok {
+            if status.is_err() {
                 return evaluate_check_operator(None, *operator, expected);
             }
 
-            let actual_str = if val_type == REG_DWORD && data_len >= 4 {
-                let v = u32::from_le_bytes([data_buf[0], data_buf[1], data_buf[2], data_buf[3]]);
-                v.to_string()
-            } else if val_type == REG_QWORD && data_len >= 8 {
-                let v = u64::from_le_bytes([
-                    data_buf[0],
-                    data_buf[1],
-                    data_buf[2],
-                    data_buf[3],
-                    data_buf[4],
-                    data_buf[5],
-                    data_buf[6],
-                    data_buf[7],
+            let actual_slice = &data_buf[..(data_len as usize).min(data_buf.len())];
+            let actual_str = if val_type == REG_DWORD && actual_slice.len() >= 4 {
+                let v = u32::from_le_bytes([
+                    actual_slice[0],
+                    actual_slice[1],
+                    actual_slice[2],
+                    actual_slice[3],
                 ]);
                 v.to_string()
-            } else if val_type == REG_SZ || val_type == REG_EXPAND_SZ {
-                let u16_vec = bytes_to_u16_vec(&data_buf[..data_len as usize]);
-                String::from_utf16_lossy(&u16_vec)
+            } else if val_type == REG_QWORD && actual_slice.len() >= 8 {
+                let v = u64::from_le_bytes([
+                    actual_slice[0],
+                    actual_slice[1],
+                    actual_slice[2],
+                    actual_slice[3],
+                    actual_slice[4],
+                    actual_slice[5],
+                    actual_slice[6],
+                    actual_slice[7],
+                ]);
+                v.to_string()
+            } else if val_type == REG_EXPAND_SZ {
+                expand_env_strings(&decode_reg_utf16(actual_slice))
+            } else if val_type == REG_MULTI_SZ {
+                let u16s = super::registry_clean::bytes_to_u16_vec(actual_slice);
+                u16s.split(|&c| c == 0)
+                    .filter(|seg| !seg.is_empty())
+                    .map(String::from_utf16_lossy)
+                    .collect::<Vec<_>>()
+                    .join("\n")
             } else {
-                let u16_vec = bytes_to_u16_vec(&data_buf[..data_len as usize]);
-                String::from_utf16_lossy(&u16_vec)
+                decode_reg_utf16(actual_slice)
             };
 
             evaluate_check_operator(Some(&actual_str), *operator, expected)
@@ -304,17 +309,26 @@ pub fn evaluate_prereq_condition(cond: &PrereqCondition, install_dir: Option<&Pa
     }
 }
 
+/// Validate that a prerequisite download URL uses an explicit `http://` or `https://` scheme
+/// so `ShellExecuteW` can never be abused to launch arbitrary local files or commands.
+pub fn is_safe_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://"))
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 /// Show a modal warning dialog when a `PromptAndAbort` prerequisite fails, optionally opening `download_url`.
 pub fn prompt_prereq_abort(rule_name: &str, message: &str, download_url: &str) {
     let title = format!("环境检测未通过 - {}", rule_name);
     let title_w = to_wide(&title);
-    let has_url = !download_url.trim().is_empty();
+    let trimmed_url = download_url.trim();
+    let has_safe_url = is_safe_http_url(trimmed_url);
 
-    let full_msg = if has_url {
+    let full_msg = if has_safe_url {
         format!(
             "{}\n\n是否立即在浏览器中打开组件下载页面？\n{}",
-            message,
-            download_url.trim()
+            message, trimmed_url
         )
     } else {
         message.to_string()
@@ -322,7 +336,7 @@ pub fn prompt_prereq_abort(rule_name: &str, message: &str, download_url: &str) {
     let msg_w = to_wide(&full_msg);
 
     unsafe {
-        let flags = if has_url {
+        let flags = if has_safe_url {
             MB_YESNO | MB_ICONWARNING
         } else {
             MB_OK | MB_ICONWARNING
@@ -333,8 +347,8 @@ pub fn prompt_prereq_abort(rule_name: &str, message: &str, download_url: &str) {
             PCWSTR(title_w.as_ptr()),
             flags,
         );
-        if has_url && resp == IDYES {
-            shell_open(Path::new(download_url.trim()), None, None);
+        if has_safe_url && resp == IDYES {
+            shell_open(Path::new(trimmed_url), None, None);
         }
     }
 }

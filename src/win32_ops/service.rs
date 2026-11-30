@@ -1,15 +1,14 @@
 use super::process::query_restart_manager_locking_services;
-use super::shell::{expand_install_path, to_wide};
+use super::shell::{expand_env_strings, quote_windows_arg, to_wide};
 use super::uninstall::is_safe_application_folder;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_MORE_DATA, HANDLE, HWND};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteKeyW, RegDeleteTreeW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
-    REG_VALUE_TYPE,
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
+    KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, TerminateProcess,
@@ -112,28 +111,40 @@ pub fn is_current_process_elevated() -> bool {
 fn read_reg_string(hkey: HKEY, val_name: &str) -> Option<String> {
     let name_w = to_wide(val_name);
     let mut val_type = REG_VALUE_TYPE::default();
-    let mut buf = vec![0u8; 2048];
-    let mut byte_len = buf.len() as u32;
+    let mut buf = vec![0u16; 1024];
+    let mut byte_len = (buf.len() * 2) as u32;
     unsafe {
-        if RegQueryValueExW(
+        let mut status = RegQueryValueExW(
             hkey,
             PCWSTR(name_w.as_ptr()),
             None,
             Some(&mut val_type),
-            Some(buf.as_mut_ptr()),
+            Some(buf.as_mut_ptr() as *mut u8),
             Some(&mut byte_len),
-        )
-        .is_ok()
-            && (val_type == REG_SZ || val_type == REG_EXPAND_SZ)
-            && byte_len >= 2
-        {
-            let u16_len = (byte_len as usize) / 2;
-            let u16_slice = std::slice::from_raw_parts(buf.as_ptr() as *const u16, u16_len);
+        );
+        if status == ERROR_MORE_DATA && byte_len > 0 && byte_len <= 1024 * 1024 {
+            let needed_u16 = (byte_len as usize).div_ceil(2);
+            buf.resize(needed_u16, 0);
+            byte_len = (buf.len() * 2) as u32;
+            status = RegQueryValueExW(
+                hkey,
+                PCWSTR(name_w.as_ptr()),
+                None,
+                Some(&mut val_type),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut byte_len),
+            );
+        }
+        if status.is_ok() && (val_type == REG_SZ || val_type == REG_EXPAND_SZ) && byte_len >= 2 {
+            let u16_len = ((byte_len as usize) / 2).min(buf.len());
+            let u16_slice = &buf[..u16_len];
             let end = u16_slice
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(u16_slice.len());
-            let s = String::from_utf16_lossy(&u16_slice[..end]).trim().to_string();
+            let s = String::from_utf16_lossy(&u16_slice[..end])
+                .trim()
+                .to_string();
             if !s.is_empty() {
                 return Some(s);
             }
@@ -166,6 +177,27 @@ fn read_reg_dword(hkey: HKEY, val_name: &str) -> Option<u32> {
     None
 }
 
+fn is_known_service_wrapper_exe(exe_path_lower: &str) -> bool {
+    let fname = Path::new(exe_path_lower)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe_path_lower);
+    matches!(
+        fname,
+        "nssm.exe"
+            | "nssm64.exe"
+            | "nssm32.exe"
+            | "srvany.exe"
+            | "srvany-ng.exe"
+            | "winsw.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+    )
+}
+
 /// Check if a service's `ImagePath` (or wrapper parameter path) points inside `install_dir`.
 pub(crate) fn image_path_matches_install_dir(
     raw_image_path: &str,
@@ -176,13 +208,12 @@ pub(crate) fn image_path_matches_install_dir(
         return false;
     }
 
-    let expanded = expand_install_path(raw_image_path.trim())
-        .to_string_lossy()
-        .to_string();
+    let expanded = expand_env_strings(raw_image_path.trim());
     let norm = expanded
         .replace('/', "\\")
         .trim()
         .trim_start_matches("\\??\\")
+        .trim_start_matches("\\\\?\\")
         .to_ascii_lowercase();
 
     if norm.is_empty() {
@@ -190,25 +221,43 @@ pub(crate) fn image_path_matches_install_dir(
     }
 
     // 1. Quoted executable path at start: `"C:\Path\To\App\svc.exe" --args`
-    if let Some(rest) = norm.strip_prefix('"') {
+    let (primary_exe, rest_args) = if let Some(rest) = norm.strip_prefix('"') {
         if let Some(end_quote) = rest.find('"') {
-            let exe_part = rest[..end_quote].trim_end_matches('\\');
-            if exe_part == dir_norm || exe_part.starts_with(dir_prefix) {
-                return true;
-            }
+            (&rest[..end_quote], &rest[end_quote + 1..])
+        } else {
+            (rest, "")
         }
+    } else if let Some(sp) = norm.find(' ') {
+        // For unquoted paths with spaces (e.g. `C:\Program Files\MyApp\svc.exe --arg`),
+        // check direct prefix match on the full normalized string first below.
+        (&norm[..sp], &norm[sp..])
+    } else {
+        (norm.as_str(), "")
+    };
+
+    let primary_clean = primary_exe.trim_end_matches('\\');
+    if primary_clean == dir_norm || primary_clean.starts_with(dir_prefix) {
+        return true;
     }
 
-    // 2. Unquoted executable path at start: `C:\Path\To\App\svc.exe --args`
+    // 2. Unquoted executable path at start (handles spaces in `C:\Program Files\...`):
     if norm == dir_norm || norm.starts_with(dir_prefix) {
         return true;
     }
 
-    // 3. Wrapper service (e.g. nssm.exe / cmd.exe / srvany) passing target inside `install_dir` as argument
-    let quoted_prefix = format!("\"{}", dir_prefix);
-    let spaced_prefix = format!(" {}", dir_prefix);
-    if norm.contains(&quoted_prefix) || norm.contains(&spaced_prefix) {
-        return true;
+    // 3. Wrapper service (e.g. nssm.exe / cmd.exe / srvany) passing target inside `install_dir` as argument.
+    //    Only match argument paths when the primary binary is a recognized service wrapper so unrelated
+    //    system/third-party services referencing the directory in a CLI flag are never misidentified.
+    if is_known_service_wrapper_exe(primary_clean) {
+        let quoted_prefix = format!("\"{}", dir_prefix);
+        let spaced_prefix = format!(" {}", dir_prefix);
+        let eq_prefix = format!("={}", dir_prefix);
+        if rest_args.contains(&quoted_prefix)
+            || rest_args.contains(&spaced_prefix)
+            || rest_args.contains(&eq_prefix)
+        {
+            return true;
+        }
     }
 
     false
@@ -654,24 +703,8 @@ pub fn delete_service_in_process(service_name: &str, timeout_ms: u32) -> Result<
             return Err(err);
         }
 
-        // Also attempt to remove the service registry tree if all handles are closed
-        let reg_path = format!("SYSTEM\\CurrentControlSet\\Services\\{}", service_name);
-        let reg_w = to_wide(&reg_path);
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(reg_w.as_ptr()),
-            0,
-            KEY_READ | KEY_WRITE,
-            &mut hkey,
-        )
-        .is_ok()
-        {
-            let _ = RegDeleteTreeW(hkey, PCWSTR::null());
-            let _ = RegCloseKey(hkey);
-            let _ = RegDeleteKeyW(HKEY_LOCAL_MACHINE, PCWSTR(reg_w.as_ptr()));
-        }
-
+        // Let SCM delete the service registry key once all service handles close;
+        // manually deleting HKLM\SYSTEM\CurrentControlSet\Services\<name> can desync SCM state.
         Ok(())
     }
 }
@@ -682,9 +715,9 @@ fn run_elevated_service_helper(op: &str, services: &[String]) -> Result<(), Stri
         return Ok(());
     }
     let cur_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {}", e))?;
-    let mut args_parts = vec![format!("--service-op {}", op)];
+    let mut args_parts = vec!["--service-op".to_string(), quote_windows_arg(op)];
     for s in services {
-        args_parts.push(format!("\"{}\"", s.replace('"', "")));
+        args_parts.push(quote_windows_arg(s));
     }
     let params_str = args_parts.join(" ");
 

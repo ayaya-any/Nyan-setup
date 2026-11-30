@@ -1,7 +1,8 @@
-use crate::d2d::{rgb, D2DRenderer, RectF};
+use crate::d2d::{rgb, CustomIconCacheEntry, D2DRenderer, RectF};
 use crate::icon;
-use material_icons::{icon_to_char, Icon as MaterialIcon};
 use std::path::Path;
+use std::time::UNIX_EPOCH;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING, D2D1_PIXEL_FORMAT,
@@ -9,57 +10,36 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1Factory, ID2D1PathGeometry, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_BITMAP_PROPERTIES,
 };
-use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
+pub const VECTOR_ICON_COUNT: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
 pub enum VectorIcon {
-    Info,
-    Folder,
-    Document,
-    Rocket,
-    Check,
-    Shield,
-    HardDrive,
-    Trash,
-    Sun,
-    Moon,
-    Minimize,
-    Close,
-    Sparkles,
-    Play,
-    ChevronDown,
-    ChevronUp,
+    Info = 0,
+    Folder = 1,
+    Document = 2,
+    Rocket = 3,
+    Check = 4,
+    Shield = 5,
+    HardDrive = 6,
+    Trash = 7,
+    Sun = 8,
+    Moon = 9,
+    Minimize = 10,
+    Close = 11,
+    Sparkles = 12,
+    Play = 13,
+    ChevronDown = 14,
+    ChevronUp = 15,
 }
 
 impl VectorIcon {
-    /// Convert to strongly-typed `material_icons::Icon` from the `material-icons` crate.
-    pub const fn to_material_icon(self) -> MaterialIcon {
-        match self {
-            Self::Check => MaterialIcon::Check,
-            Self::Folder => MaterialIcon::FolderOpen,
-            Self::Document => MaterialIcon::Description,
-            Self::Info => MaterialIcon::Info,
-            Self::Rocket => MaterialIcon::RocketLaunch,
-            Self::Shield => MaterialIcon::VerifiedUser,
-            Self::HardDrive => MaterialIcon::Storage,
-            Self::Trash => MaterialIcon::Delete,
-            Self::Sun => MaterialIcon::LightMode,
-            Self::Moon => MaterialIcon::DarkMode,
-            Self::Minimize => MaterialIcon::Remove,
-            Self::Close => MaterialIcon::Close,
-            Self::Sparkles => MaterialIcon::AutoAwesome,
-            Self::Play => MaterialIcon::PlayArrow,
-            Self::ChevronDown => MaterialIcon::ExpandMore,
-            Self::ChevronUp => MaterialIcon::ExpandLess,
-        }
-    }
-
-    /// Return the Unicode glyph `char` in `MaterialIcons-Regular.ttf` via `material_icons::icon_to_char`.
-    pub fn material_char(self) -> char {
-        icon_to_char(self.to_material_icon())
+    pub const fn index(self) -> usize {
+        self as usize
     }
 
     /// Official Google Material Icons (`MaterialIcons`, 24x24 viewBox) icon identifier.
@@ -397,49 +377,44 @@ pub fn build_material_icon_geometry(
 }
 
 impl D2DRenderer {
-    /// Draw crisp Google MaterialIcons using the embedded `material-icons` crate font (`MaterialIcons-Regular.ttf`)
-    /// with Direct2D `ID2D1PathGeometry` as fallback.
-    pub fn draw_icon(&self, icon: VectorIcon, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
-        if let Some(ref fmt) = self.font_material_icon {
-            let ch = icon.material_char();
-            let mut buf = [0u16; 2];
-            let wide = ch.encode_utf16(&mut buf);
-            let box_size = size * 1.6;
-            unsafe {
-                if let Ok(layout) =
-                    self.dwrite_factory
-                        .CreateTextLayout(wide, fmt, box_size, box_size)
-                {
-                    let _ = layout.SetFontSize(
-                        size * 1.18,
-                        DWRITE_TEXT_RANGE {
-                            startPosition: 0,
-                            length: wide.len() as u32,
-                        },
-                    );
-                    self.rt().DrawTextLayout(
-                        D2D_POINT_2F {
-                            x: cx - box_size * 0.5,
-                            y: cy - box_size * 0.5,
-                        },
-                        &layout,
-                        self.brush(color),
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    );
-                    return;
-                }
-            }
+    /// Retrieve or lazily build the unit-scaled (24x24 viewBox centered at origin) `ID2D1PathGeometry`
+    /// for a Material vector icon. Cached per renderer so `draw_icon` performs zero parsing/allocations.
+    fn cached_vector_icon(&self, icon: VectorIcon) -> Option<ID2D1PathGeometry> {
+        let slot = icon.index();
+        if let Some(ref existing) = self.vector_icon_cache.borrow()[slot] {
+            return Some(existing.clone());
         }
-
-        if let Ok(path) = build_material_icon_geometry(
+        // Build at scale = 1.0 (24x24 viewBox centered at (0, 0)), then scale/translate on draw.
+        let geom = build_material_icon_geometry(
             &self.d2d_factory,
             icon.material_svg_path(),
-            cx,
-            cy,
-            size,
-        ) {
+            0.0,
+            0.0,
+            24.0 / 1.18,
+        )
+        .ok()?;
+        self.vector_icon_cache.borrow_mut()[slot] = Some(geom.clone());
+        Some(geom)
+    }
+
+    /// Draw crisp Google MaterialIcons using cached Direct2D `ID2D1PathGeometry` + affine transform.
+    pub fn draw_icon(&self, icon: VectorIcon, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
+        if let Some(geom) = self.cached_vector_icon(icon) {
+            let scale = (size * 1.18) / 24.0;
+            let xf = Matrix3x2 {
+                M11: scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: scale,
+                M31: cx,
+                M32: cy,
+            };
+            let identity = Matrix3x2::identity();
             unsafe {
-                self.rt().FillGeometry(&path, self.brush(color), None);
+                let rt = self.rt();
+                rt.SetTransform(&xf);
+                rt.FillGeometry(&geom, self.brush(color), None);
+                rt.SetTransform(&identity);
             }
         }
     }
@@ -488,59 +463,90 @@ impl D2DRenderer {
         Some((bmp, art_scale))
     }
 
+    fn draw_cached_bitmap(&self, rect: RectF, bmp: &ID2D1Bitmap, art_scale: f32) {
+        let dw = rect.w * art_scale;
+        let dh = rect.h * art_scale;
+        let dest = RectF::new(
+            rect.x + (rect.w - dw) * 0.5,
+            rect.y + (rect.h - dh) * 0.5,
+            dw,
+            dh,
+        );
+        unsafe {
+            self.rt().DrawBitmap(
+                bmp,
+                Some(&dest.to_d2d()),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+    }
+
     /// Draw the application icon (`resources/app.ico`) into `rect`.
     pub fn draw_nyan_app_icon(&self, rect: RectF) {
         let size = icon::pick_size(rect.w * self.dpi_scale);
         match self.app_icon_bitmap(size) {
-            Some((bmp, art_scale)) => {
-                let dw = rect.w * art_scale;
-                let dh = rect.h * art_scale;
-                let dest = RectF::new(
-                    rect.x + (rect.w - dw) * 0.5,
-                    rect.y + (rect.h - dh) * 0.5,
-                    dw,
-                    dh,
-                );
-                unsafe {
-                    self.rt().DrawBitmap(
-                        &bmp,
-                        Some(&dest.to_d2d()),
-                        1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
-                }
-            }
+            Some((bmp, art_scale)) => self.draw_cached_bitmap(rect, &bmp, art_scale),
             None => self.fill_rounded_rect(rect, rect.h * 0.23, rgb(0x4F46E5)),
         }
     }
 
-    /// Draw the application icon, with optional custom `.ico` file override (for Studio live preview).
+    /// Draw the application icon, with cached optional custom `.ico` file override (for Studio live preview).
     pub fn draw_app_icon_with_override(&self, rect: RectF, custom_ico_path: Option<&str>) {
-        if let Some(path_str) = custom_ico_path {
-            let path = Path::new(path_str.trim());
-            if path.is_file() {
-                if let Ok(bytes) = std::fs::read(path) {
-                    let size = icon::pick_size(rect.w * self.dpi_scale);
-                    if let Some(img) = icon::decode_ico(&bytes, size) {
-                        if let Some(bmp) = self.create_bitmap_from_icon(&img) {
-                            let dw = rect.w * img.art_scale;
-                            let dh = rect.h * img.art_scale;
-                            let dest = RectF::new(
-                                rect.x + (rect.w - dw) * 0.5,
-                                rect.y + (rect.h - dh) * 0.5,
-                                dw,
-                                dh,
-                            );
-                            unsafe {
-                                self.rt().DrawBitmap(
-                                    &bmp,
-                                    Some(&dest.to_d2d()),
-                                    1.0,
-                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                                    None,
-                                );
+        if let Some(raw_path) = custom_ico_path {
+            let trimmed = raw_path.trim();
+            if !trimmed.is_empty() {
+                let path = Path::new(trimmed);
+                if let Ok(meta) = std::fs::metadata(path) {
+                    if meta.is_file() {
+                        let file_len = meta.len();
+                        let modified_nanos = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let size = icon::pick_size(rect.w * self.dpi_scale);
+
+                        let cached = {
+                            let guard = self.custom_icon_cache.borrow();
+                            guard.as_ref().and_then(|c| {
+                                if c.path == trimmed
+                                    && c.file_len == file_len
+                                    && c.modified_nanos == modified_nanos
+                                    && c.size == size
+                                {
+                                    Some(c.bitmap.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+
+                        let decoded_opt = match cached {
+                            Some(hit) => hit,
+                            None => {
+                                let decoded = std::fs::read(path)
+                                    .ok()
+                                    .and_then(|bytes| icon::decode_ico(&bytes, size))
+                                    .and_then(|img| {
+                                        self.create_bitmap_from_icon(&img)
+                                            .map(|bmp| (bmp, img.art_scale))
+                                    });
+                                *self.custom_icon_cache.borrow_mut() = Some(CustomIconCacheEntry {
+                                    path: trimmed.to_string(),
+                                    file_len,
+                                    modified_nanos,
+                                    size,
+                                    bitmap: decoded.clone(),
+                                });
+                                decoded
                             }
+                        };
+
+                        if let Some((bmp, art_scale)) = decoded_opt {
+                            self.draw_cached_bitmap(rect, &bmp, art_scale);
                             return;
                         }
                     }

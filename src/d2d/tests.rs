@@ -49,10 +49,6 @@ fn test_text_input_selection_and_editing() {
 #[test]
 fn test_material_icons_svg_geometry_renders_all() {
     let mut d2d = D2DRenderer::new().expect("D2D Init");
-    assert!(
-        d2d.font_material_icon.is_some(),
-        "In-memory MaterialIcons-Regular.ttf from material-icons crate should load into DirectWrite"
-    );
     d2d.resize(512, 64, 96);
     let pal = MaterialPalette::light();
     let all_icons = [
@@ -73,12 +69,13 @@ fn test_material_icons_svg_geometry_renders_all() {
         VectorIcon::ChevronDown,
         VectorIcon::ChevronUp,
     ];
+    assert_eq!(all_icons.len(), VECTOR_ICON_COUNT);
     unsafe {
         d2d.rt().BeginDraw();
         d2d.rt().Clear(Some(&pal.surface));
         for (i, icon) in all_icons.iter().enumerate() {
+            assert_eq!(icon.index(), i);
             assert!(!icon.material_name().is_empty());
-            assert!(icon.material_char() as u32 >= 0xE000);
             let geom = build_material_icon_geometry(
                 &d2d.d2d_factory,
                 icon.material_svg_path(),

@@ -3,7 +3,7 @@ use crate::d2d::{rgb, rgba, ButtonVariant, RectF, VectorIcon};
 use crate::package::{
     CheckOperator, PrereqAction, PrereqCondition, PrerequisiteRule, RegArchView, RegHiveRoot,
 };
-use crate::win32_ops::{evaluate_prereq_condition, pick_open_file_dialog};
+use crate::win32_ops::pick_open_file_dialog;
 
 impl StudioWindowState {
     pub(crate) fn draw_tab_prerequisites(&self, card: RectF) {
@@ -54,8 +54,23 @@ impl StudioWindowState {
         self.renderer
             .draw_rounded_rect(list_box, 10.0, 1.0, pal.outline_subtle);
 
+        let max_rules_vis = 6usize;
+        let total_rules = self.config.prerequisites.len();
+        let scroll_start = self
+            .prereq_scroll_offset
+            .min(total_rules.saturating_sub(max_rules_vis));
+        let header_title = if total_rules > max_rules_vis {
+            format!(
+                "检测规则列表 ({}-{}/{})",
+                scroll_start + 1,
+                (scroll_start + max_rules_vis).min(total_rules),
+                total_rules
+            )
+        } else {
+            format!("检测规则列表 ({})", total_rules)
+        };
         self.renderer.draw_text(
-            &format!("检测规则列表 ({})", self.config.prerequisites.len()),
+            &header_title,
             &self.renderer.font_caption,
             RectF::new(list_box.x + 12.0, list_box.y + 8.0, list_w - 24.0, 18.0),
             pal.text_secondary,
@@ -64,17 +79,18 @@ impl StudioWindowState {
             false,
         );
 
-        let max_rules_vis = 6usize;
-        for (idx, rule) in self
+        for (vis_idx, rule) in self
             .config
             .prerequisites
             .iter()
+            .skip(scroll_start)
             .take(max_rules_vis)
             .enumerate()
         {
+            let idx = scroll_start + vis_idx;
             let item_r = RectF::new(
                 list_box.x + 8.0,
-                list_box.y + 32.0 + (idx as f32) * 46.0,
+                list_box.y + 32.0 + (vis_idx as f32) * 46.0,
                 list_w - 16.0,
                 42.0,
             );
@@ -120,7 +136,8 @@ impl StudioWindowState {
                 false,
             );
 
-            let local_ok = evaluate_prereq_condition(&rule.condition, None);
+            // Read cached local evaluation status (refreshed only on rule creation/edit, never on paint).
+            let local_ok = self.prereq_local_status.get(idx).copied().unwrap_or(false);
             let sub_tag = format!(
                 "{} · {}",
                 rule.condition.short_tag(),
@@ -811,6 +828,7 @@ impl StudioWindowState {
                 },
             }
         }
+        self.refresh_prereq_statuses();
         true
     }
 
@@ -818,12 +836,13 @@ impl StudioWindowState {
         &mut self,
         x: f32,
         y: f32,
-        card: RectF,
-        x0: f32,
-        w_full: f32,
-        btn_next: RectF,
         prev_focus: FocusedField,
     ) {
+        let card = self.content_card_rect();
+        let x0 = card.x + 28.0;
+        let w_full = card.w - 56.0;
+        let btn_next = Self::card_footer_next_btn(card);
+
         // 1. Top Preset Bar
         let preset_w = (w_full - 30.0) / 4.0;
         for i in 0..4usize {
@@ -842,6 +861,10 @@ impl StudioWindowState {
                 };
                 self.config.prerequisites.push(new_rule);
                 self.selected_prereq_idx = self.config.prerequisites.len().saturating_sub(1);
+                if self.selected_prereq_idx >= self.prereq_scroll_offset + 6 {
+                    self.prereq_scroll_offset = self.selected_prereq_idx.saturating_sub(5);
+                }
+                self.refresh_prereq_statuses();
                 self.add_ripple(x, y, pr, rgba(0x6366F1, 0.25));
                 return;
             }
@@ -850,10 +873,16 @@ impl StudioWindowState {
         // 2. Left Rule List & Delete button
         let list_w = 216.0;
         let list_box = RectF::new(x0, card.y + 128.0, list_w, 368.0);
-        for idx in 0..self.config.prerequisites.len().min(6) {
+        let max_rules_vis = 6usize;
+        let total_rules = self.config.prerequisites.len();
+        let scroll_start = self
+            .prereq_scroll_offset
+            .min(total_rules.saturating_sub(max_rules_vis));
+        for vis_idx in 0..total_rules.saturating_sub(scroll_start).min(max_rules_vis) {
+            let idx = scroll_start + vis_idx;
             let item_r = RectF::new(
                 list_box.x + 8.0,
-                list_box.y + 32.0 + (idx as f32) * 46.0,
+                list_box.y + 32.0 + (vis_idx as f32) * 46.0,
                 list_w - 16.0,
                 42.0,
             );
@@ -885,6 +914,10 @@ impl StudioWindowState {
             {
                 self.selected_prereq_idx = self.config.prerequisites.len() - 1;
             }
+            self.prereq_scroll_offset = self
+                .prereq_scroll_offset
+                .min(self.config.prerequisites.len().saturating_sub(max_rules_vis));
+            self.refresh_prereq_statuses();
             return;
         }
 

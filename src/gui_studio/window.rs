@@ -1,6 +1,6 @@
 use super::{
-    FocusedField, StudioWindowState, TIMER_ANIM, TIMER_CARET, WIN_HEIGHT_DIP, WIN_WIDTH_DIP,
-    WM_APP_BUILD_EVENT,
+    FocusedField, StudioWindowState, TIMER_ANIM, TIMER_CARET, TIMER_DEBOUNCE, WIN_HEIGHT_DIP,
+    WIN_WIDTH_DIP, WM_APP_BUILD_EVENT,
 };
 use crate::d2d::D2DRenderer;
 use crate::win32_ops::to_wide;
@@ -19,10 +19,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, CREATESTRUCTW, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
     IDC_ARROW, ICON_BIG, ICON_SMALL, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_SHOW, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETICON, WM_SIZE,
-    WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    SW_SHOW, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
+
+#[allow(clippy::manual_dangling_ptr)]
+const fn make_int_resource(id: u16) -> PCWSTR {
+    PCWSTR(id as usize as *const u16)
+}
 
 pub fn run_studio_gui() -> Result<(), String> {
     let renderer = D2DRenderer::new()?;
@@ -31,7 +37,7 @@ pub fn run_studio_gui() -> Result<(), String> {
     unsafe {
         let h_instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
         let class_name = to_wide("NyanSetupStudioWndClass");
-        let app_icon = LoadIconW(h_instance, PCWSTR(1 as *const u16)).unwrap_or_default();
+        let app_icon = LoadIconW(h_instance, make_int_resource(1)).unwrap_or_default();
 
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
@@ -58,7 +64,7 @@ pub fn run_studio_gui() -> Result<(), String> {
         let state_ptr = Box::into_raw(state);
 
         // Pure borderless WS_POPUP window: NO WS_CAPTION, NO WS_THICKFRAME
-        let hwnd = CreateWindowExW(
+        let hwnd = match CreateWindowExW(
             WS_EX_APPWINDOW,
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
@@ -71,8 +77,13 @@ pub fn run_studio_gui() -> Result<(), String> {
             None,
             h_instance,
             Some(state_ptr as *const _),
-        )
-        .map_err(|e| format!("创建窗口失败: {}", e))?;
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(Box::from_raw(state_ptr));
+                return Err(format!("创建窗口失败: {}", e));
+            }
+        };
 
         if !app_icon.is_invalid() {
             let _ = SendMessageW(
@@ -206,12 +217,26 @@ unsafe extern "system" fn studio_wnd_proc(
             state.on_keydown(wparam.0 as u16);
             LRESULT(0)
         }
+        WM_IME_STARTCOMPOSITION => {
+            state.update_ime_position();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CLOSE => {
+            if state.is_building {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_CARET {
                 if state.focused_field != FocusedField::None {
                     state.caret_visible = !state.caret_visible;
                     state.invalidate();
                 }
+            } else if wparam.0 == TIMER_DEBOUNCE {
+                let _ = KillTimer(hwnd, TIMER_DEBOUNCE);
+                state.rescan_source_dir();
+                state.invalidate();
             } else if wparam.0 == TIMER_ANIM {
                 state.ripples.retain_mut(|r| r.step());
                 if state.is_building {

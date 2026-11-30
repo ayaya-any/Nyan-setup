@@ -5,20 +5,38 @@ use crate::package::{
 use crc32fast::Hasher;
 use lzma_rust::{CountingWriter, LZMA2Options, LZMA2Reader, LZMA2Writer};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+
+/// Maximum accepted compressed manifest size (64 MiB) to defend against corrupted/malicious footers.
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+/// Fixed preset used for compressing & decompressing the JSON manifest so dict_size always matches.
+const MANIFEST_LZMA2_PRESET: u32 = 6;
+/// Streaming I/O buffer size (256 KiB) for chunked file reads/writes.
+const STREAM_BUF_SIZE: usize = 256 * 1024;
+/// Maximum file size eligible for in-memory x86 BCJ pre-filtering (256 MiB).
+const MAX_BCJ_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+static TEMP_OUT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_pe_bcj_extension(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.ends_with(".exe")
+        || lower.ends_with(".dll")
+        || lower.ends_with(".sys")
+        || lower.ends_with(".ocx")
+}
 
 /// Detect whether a file is a Windows PE executable/library (`MZ` header) eligible for x86 BCJ pre-filtering.
 pub fn should_apply_x86_bcj(rel_path: &str, data: &[u8]) -> bool {
     if data.len() < 64 || &data[0..2] != b"MZ" {
         return false;
     }
-    let lower = rel_path.to_ascii_lowercase();
-    lower.ends_with(".exe")
-        || lower.ends_with(".dll")
-        || lower.ends_with(".sys")
-        || lower.ends_with(".ocx")
+    is_pe_bcj_extension(rel_path)
 }
 
 /// Reversible x86 BCJ (LZX/CAB style E8/E9 Call/Jump) pre-filter:
@@ -112,9 +130,20 @@ pub fn read_package_from_exe(exe_path: &Path) -> io::Result<Option<(NyanFooter, 
         return Ok(None);
     };
 
-    if footer.manifest_offset + footer.manifest_size + FOOTER_SIZE > file_len
+    let Some(manifest_end) = footer
+        .manifest_offset
+        .checked_add(footer.manifest_size)
+        .and_then(|v| v.checked_add(FOOTER_SIZE))
+    else {
+        return Ok(None);
+    };
+
+    if manifest_end > file_len
+        || footer.manifest_size == 0
+        || footer.manifest_size > MAX_MANIFEST_BYTES
         || footer.stub_size == 0
         || footer.stub_size > footer.data_offset
+        || footer.data_offset > footer.manifest_offset
     {
         return Ok(None);
     }
@@ -123,8 +152,8 @@ pub fn read_package_from_exe(exe_path: &Path) -> io::Result<Option<(NyanFooter, 
     let mut compressed_manifest = vec![0u8; footer.manifest_size as usize];
     file.read_exact(&mut compressed_manifest)?;
 
-    let manifest_bytes =
-        lzma2_decompress_bytes(&compressed_manifest, LZMA2Options::DICT_SIZE_DEFAULT)?;
+    let manifest_dict = LZMA2Options::with_preset(MANIFEST_LZMA2_PRESET).dict_size;
+    let manifest_bytes = lzma2_decompress_bytes(&compressed_manifest, manifest_dict)?;
     let manifest: PackageManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -171,7 +200,7 @@ pub fn collect_source_files(source_dir: &Path) -> io::Result<Vec<(PathBuf, Strin
             } else if metadata.is_file() {
                 let rel = path
                     .strip_prefix(root)
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?
+                    .map_err(io::Error::other)?
                     .to_string_lossy()
                     .replace('/', "\\");
                 out.push((path, rel, metadata.len()));
@@ -272,7 +301,20 @@ pub fn build_installer_package(
         }
     }
 
-    let output_canonical = output_exe_path.canonicalize().ok();
+    // Filter out `output_exe_path` BEFORE opening/truncating it so progress totals are exact
+    // and we never read an output file that resides inside `source_dir`.
+    if let Ok(out_can) = output_exe_path.canonicalize() {
+        files.retain(|(full_path, _, _)| {
+            full_path
+                .canonicalize()
+                .map(|c| c != out_can)
+                .unwrap_or(true)
+        });
+    }
+    if files.is_empty() {
+        return Err("源目录中没有可打包的文件，请检查源目录路径。".to_string());
+    }
+
     let mut stub_bytes = extract_pure_stub_bytes(stub_exe_path)
         .map_err(|e| format!("读取安装器 Stub 模板失败: {}", e))?;
 
@@ -296,9 +338,37 @@ pub fn build_installer_package(
         }
     }
 
+    // Write into a sibling temporary file first and atomically replace `output_exe_path` on success
+    // so a failed build never leaves a corrupted executable behind.
+    struct TempFileGuard(Option<PathBuf>);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.0 {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
+    let seq = TEMP_OUT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.nyan_tmp_{}_{}",
+        output_exe_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "installer.exe".to_string()),
+        std::process::id(),
+        seq
+    );
+    let tmp_out_path = output_exe_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+    let mut tmp_guard = TempFileGuard(Some(tmp_out_path.clone()));
+
     let stub_size = stub_bytes.len() as u64;
-    let mut out_file = File::create(output_exe_path)
-        .map_err(|e| format!("无法创建输出文件 {}: {}", output_exe_path.display(), e))?;
+    let mut out_file = File::create(&tmp_out_path)
+        .map_err(|e| format!("无法创建临时输出文件 {}: {}", tmp_out_path.display(), e))?;
     out_file
         .write_all(&stub_bytes)
         .map_err(|e| format!("写入 Stub 头部失败: {}", e))?;
@@ -307,69 +377,119 @@ pub fn build_installer_package(
     let opts = LZMA2Options::with_preset(config.compression_level.clamp(1, 9));
     let dict_size = opts.dict_size;
 
-    let mut solid_compressed_data = Vec::new();
     let mut file_entries = Vec::with_capacity(files.len());
     let mut solid_offset = 0u64;
     let mut total_uncompressed_bytes = 0u64;
+    let mut chunk_buf = vec![0u8; STREAM_BUF_SIZE];
 
+    // Stream compressed LZMA2 blocks directly into `out_file` (via BufWriter) instead of buffering
+    // the entire archive in RAM.
     {
-        let mut solid_encoder =
-            LZMA2Writer::new(CountingWriter::new(&mut solid_compressed_data), &opts);
-        let total_files = files.len();
+        let mut buf_out = BufWriter::with_capacity(STREAM_BUF_SIZE, &mut out_file);
+        {
+            let mut solid_encoder = LZMA2Writer::new(CountingWriter::new(&mut buf_out), &opts);
+            let total_files = files.len();
 
-        for (idx, (full_path, rel_path, _size)) in files.into_iter().enumerate() {
-            if let (Some(ref out_can), Ok(ref cur_can)) =
-                (&output_canonical, full_path.canonicalize())
-            {
-                if out_can == cur_can {
-                    continue;
+            for (idx, (full_path, rel_path, file_size_hint)) in files.into_iter().enumerate() {
+                notify(BuildProgressEvent::Compressing {
+                    current_index: idx + 1,
+                    total_files,
+                    relative_path: rel_path.clone(),
+                });
+
+                let mut src_file = BufReader::with_capacity(
+                    STREAM_BUF_SIZE,
+                    File::open(&full_path)
+                        .map_err(|e| format!("打开文件 {} 失败: {}", rel_path, e))?,
+                );
+
+                // Only PE executables/DLLs within `MAX_BCJ_FILE_BYTES` are loaded into memory for BCJ;
+                // all other files (large assets, media, models, archives) are streamed chunk-by-chunk.
+                let candidate_bcj =
+                    is_pe_bcj_extension(&rel_path) && file_size_hint <= MAX_BCJ_FILE_BYTES;
+                let mut header_probe = [0u8; 64];
+                let mut probe_len = 0usize;
+                if candidate_bcj {
+                    while probe_len < header_probe.len() {
+                        let n = src_file
+                            .read(&mut header_probe[probe_len..])
+                            .map_err(|e| format!("读取文件 {} 失败: {}", rel_path, e))?;
+                        if n == 0 {
+                            break;
+                        }
+                        probe_len += n;
+                    }
                 }
-            }
 
-            notify(BuildProgressEvent::Compressing {
-                current_index: idx + 1,
-                total_files,
-                relative_path: rel_path.clone(),
-            });
+                let bcj_filtered =
+                    candidate_bcj && should_apply_x86_bcj(&rel_path, &header_probe[..probe_len]);
+                let (uncompressed_size, crc32) = if bcj_filtered {
+                    let mut raw_data =
+                        Vec::with_capacity((file_size_hint as usize).max(probe_len));
+                    raw_data.extend_from_slice(&header_probe[..probe_len]);
+                    src_file
+                        .read_to_end(&mut raw_data)
+                        .map_err(|e| format!("读取文件 {} 失败: {}", rel_path, e))?;
+                    let len = raw_data.len() as u64;
+                    let mut hasher = Hasher::new();
+                    hasher.update(&raw_data);
+                    let crc = hasher.finalize();
+                    bcj_x86_encode(&mut raw_data);
+                    solid_encoder
+                        .write_all(&raw_data)
+                        .map_err(|e| format!("LZMA2 固实压缩写入 {} 失败: {}", rel_path, e))?;
+                    (len, crc)
+                } else {
+                    let mut hasher = Hasher::new();
+                    let mut written = 0u64;
+                    if probe_len > 0 {
+                        hasher.update(&header_probe[..probe_len]);
+                        solid_encoder
+                            .write_all(&header_probe[..probe_len])
+                            .map_err(|e| format!("LZMA2 固实压缩写入 {} 失败: {}", rel_path, e))?;
+                        written += probe_len as u64;
+                    }
+                    loop {
+                        let n = src_file
+                            .read(&mut chunk_buf)
+                            .map_err(|e| format!("读取文件 {} 失败: {}", rel_path, e))?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&chunk_buf[..n]);
+                        solid_encoder
+                            .write_all(&chunk_buf[..n])
+                            .map_err(|e| format!("LZMA2 固实压缩写入 {} 失败: {}", rel_path, e))?;
+                        written += n as u64;
+                    }
+                    (written, hasher.finalize())
+                };
 
-            let mut raw_data =
-                fs::read(&full_path).map_err(|e| format!("读取文件 {} 失败: {}", rel_path, e))?;
-            let uncompressed_size = raw_data.len() as u64;
+                file_entries.push(FileEntryMetadata {
+                    relative_path: rel_path,
+                    uncompressed_size,
+                    solid_offset,
+                    crc32,
+                    bcj_filtered,
+                });
 
-            let mut hasher = Hasher::new();
-            hasher.update(&raw_data);
-            let crc32 = hasher.finalize();
-
-            let bcj_filtered = should_apply_x86_bcj(&rel_path, &raw_data);
-            if bcj_filtered {
-                bcj_x86_encode(&mut raw_data);
+                solid_offset += uncompressed_size;
+                total_uncompressed_bytes += uncompressed_size;
             }
 
             solid_encoder
-                .write_all(&raw_data)
-                .map_err(|e| format!("LZMA2 固实压缩写入 {} 失败: {}", rel_path, e))?;
-
-            file_entries.push(FileEntryMetadata {
-                relative_path: rel_path,
-                uncompressed_size,
-                solid_offset,
-                crc32,
-                bcj_filtered,
-            });
-
-            solid_offset += uncompressed_size;
-            total_uncompressed_bytes += uncompressed_size;
+                .finish()
+                .map_err(|e| format!("完成 LZMA2 固实压缩流失败: {}", e))?;
         }
-
-        solid_encoder
-            .finish()
-            .map_err(|e| format!("完成 LZMA2 固实压缩流失败: {}", e))?;
+        buf_out
+            .flush()
+            .map_err(|e| format!("刷新 LZMA2 固实压缩缓冲失败: {}", e))?;
     }
 
-    let total_compressed_bytes = solid_compressed_data.len() as u64;
-    out_file
-        .write_all(&solid_compressed_data)
-        .map_err(|e| format!("写入固实压缩数据块失败: {}", e))?;
+    let compressed_end_pos = out_file
+        .stream_position()
+        .map_err(|e| format!("查询固实压缩流写入位置失败: {}", e))?;
+    let total_compressed_bytes = compressed_end_pos.saturating_sub(data_offset);
 
     notify(BuildProgressEvent::Finalizing);
 
@@ -383,8 +503,8 @@ pub fn build_installer_package(
 
     let manifest_json =
         serde_json::to_vec(&manifest).map_err(|e| format!("序列化安装包清单失败: {}", e))?;
-    let (compressed_manifest, _) =
-        lzma2_compress_bytes(&manifest_json, 6).map_err(|e| format!("LZMA2 压缩清单失败: {}", e))?;
+    let (compressed_manifest, _) = lzma2_compress_bytes(&manifest_json, MANIFEST_LZMA2_PRESET)
+        .map_err(|e| format!("LZMA2 压缩清单失败: {}", e))?;
 
     let manifest_offset = data_offset + total_compressed_bytes;
     let manifest_size = compressed_manifest.len() as u64;
@@ -405,6 +525,20 @@ pub fn build_installer_package(
     out_file
         .flush()
         .map_err(|e| format!("刷新文件缓冲失败: {}", e))?;
+    drop(out_file);
+
+    // Atomically move temp file into final destination (replacing existing output if present).
+    let src_w = crate::win32_ops::to_wide(&tmp_out_path.to_string_lossy());
+    let dst_w = crate::win32_ops::to_wide(&output_exe_path.to_string_lossy());
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    }
+    .map_err(|e| format!("无法替换输出文件 {}: {}", output_exe_path.display(), e))?;
+    tmp_guard.0 = None;
 
     let final_size = stub_size + total_compressed_bytes + manifest_size + FOOTER_SIZE;
     notify(BuildProgressEvent::Completed {

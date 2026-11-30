@@ -1,6 +1,6 @@
 use super::*;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[test]
 fn test_bcj_and_solid_lzma2_roundtrip() {
@@ -22,18 +22,90 @@ fn test_bcj_and_solid_lzma2_roundtrip() {
 }
 
 #[test]
-fn test_built_demo_installer_extraction() {
-    let setup_exe = Path::new("dist/NyanStudioApp_Setup.exe");
-    if setup_exe.exists() {
-        let (_footer, manifest) = read_package_from_exe(setup_exe)
-            .expect("read_package_from_exe IO")
-            .expect("valid NYANPK02 footer");
-        let out_dir = Path::new("dist/test_extract_out");
-        let extracted = extract_package_files(setup_exe, &manifest, out_dir, false, None)
-            .expect("extract_package_files");
-        assert_eq!(extracted.len(), manifest.files.len());
-        let _ = fs::remove_dir_all(out_dir);
+fn test_streaming_package_build_and_extraction_roundtrip() {
+    let current_exe = std::env::current_exe().expect("current exe");
+    let temp_dir = std::env::temp_dir().join(format!("nyan_test_stream_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let src_dir = temp_dir.join("src");
+    fs::create_dir_all(src_dir.join("assets")).unwrap();
+
+    // Include both a PE-like file (BCJ path) and a larger non-BCJ binary (> 512 KiB streaming path)
+    let mut mock_pe = b"MZ\x90\x00".to_vec();
+    for i in 0..2000u32 {
+        mock_pe.push(0xE8);
+        mock_pe.extend_from_slice(&(0x800u32.wrapping_sub(i * 5)).to_le_bytes());
     }
+    fs::write(src_dir.join("demo.exe"), &mock_pe).unwrap();
+
+    let large_asset: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
+    fs::write(src_dir.join("assets").join("blob.pak"), &large_asset).unwrap();
+
+    let out_installer = temp_dir.join("StreamSetup.exe");
+    let cfg = PackageConfig {
+        main_exe: "demo.exe".to_string(),
+        compression_level: 1,
+        ..Default::default()
+    };
+
+    let (count, raw_bytes, _) =
+        build_installer_package(&current_exe, &src_dir, &out_installer, &cfg, None)
+            .expect("build streaming installer");
+    assert_eq!(count, 2);
+    assert_eq!(raw_bytes, (mock_pe.len() + large_asset.len()) as u64);
+
+    let (footer, manifest) = read_package_from_exe(&out_installer)
+        .expect("read_package_from_exe IO")
+        .expect("valid NYANPK02 footer");
+
+    let out_dir = temp_dir.join("extracted");
+    let extracted = extract_package_files_with_context(
+        &out_installer,
+        &manifest,
+        &out_dir,
+        false,
+        None,
+        Some(footer),
+        Vec::new(),
+    )
+    .expect("extract_package_files_with_context");
+    assert_eq!(extracted.len(), 2);
+    assert_eq!(fs::read(out_dir.join("demo.exe")).unwrap(), mock_pe);
+    assert_eq!(
+        fs::read(out_dir.join("assets").join("blob.pak")).unwrap(),
+        large_asset
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_path_traversal_and_corrupt_footer_guards() {
+    assert!(sanitize_relative_path(r"C:\Windows\System32\evil.dll").is_err());
+    assert!(sanitize_relative_path(r"C:/evil.dll").is_err());
+    assert!(sanitize_relative_path(r"..\escape.txt").is_err());
+    assert!(sanitize_relative_path(r"sub\..\..\escape.txt").is_err());
+    assert!(sanitize_relative_path(r"\root\evil.dll").is_err());
+    assert!(sanitize_relative_path("").is_err());
+    assert!(sanitize_relative_path(".").is_err());
+    assert_eq!(
+        sanitize_relative_path("assets/icons/logo.png").unwrap(),
+        PathBuf::from(r"assets\icons\logo.png")
+    );
+
+    // Crafted footer with overflowing manifest_offset + manifest_size must return Ok(None), never panic.
+    let tmp = std::env::temp_dir().join(format!("nyan_bad_footer_{}.bin", std::process::id()));
+    let mut bad_blob = vec![0u8; 2048];
+    let bad_footer = NyanFooter {
+        stub_size: 1024,
+        data_offset: 1024,
+        manifest_offset: u64::MAX - 10,
+        manifest_size: 100,
+    };
+    bad_blob.extend_from_slice(&bad_footer.to_bytes());
+    fs::write(&tmp, &bad_blob).unwrap();
+    let res = read_package_from_exe(&tmp).expect("must not error on overflow footer");
+    assert!(res.is_none());
+    let _ = fs::remove_file(&tmp);
 }
 
 #[test]
@@ -53,9 +125,11 @@ fn test_custom_installer_and_uninstaller_icon() {
     fs::write(&custom_ico_path, &custom_ico).unwrap();
 
     let out_installer = temp_dir.join("MyCustomSetup.exe");
-    let mut cfg = PackageConfig::default();
-    cfg.installer_icon = Some(custom_ico_path.to_string_lossy().to_string());
-    cfg.main_exe = "app.txt".to_string();
+    let cfg = PackageConfig {
+        installer_icon: Some(custom_ico_path.to_string_lossy().to_string()),
+        main_exe: "app.txt".to_string(),
+        ..Default::default()
+    };
 
     let res = build_installer_package(&current_exe, &src_dir, &out_installer, &cfg, None);
     assert!(
@@ -115,8 +189,10 @@ fn test_bundled_prerequisite_packaging_and_conditional_execution() {
     fs::copy(&sys_cmd, &mock_redist).expect("copy cmd.exe as mock_vc_redist.exe");
 
     let out_installer = temp_dir.join("PrereqSetup.exe");
-    let mut cfg = PackageConfig::default();
-    cfg.main_exe = "app.txt".to_string();
+    let mut cfg = PackageConfig {
+        main_exe: "app.txt".to_string(),
+        ..Default::default()
+    };
 
     let satisfied_marker = temp_dir.join("should_not_exist.txt");
     cfg.prerequisites.push(PrerequisiteRule {

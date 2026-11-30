@@ -1,33 +1,37 @@
 use super::process::terminate_running_target_processes;
 use super::registry_clean::clean_all_application_registry_residue;
-use super::shell::{get_known_folder_path, to_wide};
+use super::shell::{expand_env_strings, get_known_folder_path, quote_windows_arg, to_wide};
 use crate::package::{
     extract_pure_stub_bytes, UninstallReceipt, UNINSTALL_DATA_FILE, UNINSTALL_EXE_FILE,
 };
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 
+/// Metadata for registering an application under Windows Uninstall registry keys.
+pub struct UninstallEntry<'a> {
+    pub app_id: &'a str,
+    pub app_name: &'a str,
+    pub app_version: &'a str,
+    pub publisher: &'a str,
+    pub install_dir: &'a Path,
+    pub main_exe_path: &'a Path,
+    pub uninstaller_exe_path: &'a Path,
+    pub estimated_size_kb: u32,
+}
+
 /// Register the application under `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\<app_id>`.
-pub fn register_uninstall_entry(
-    app_id: &str,
-    app_name: &str,
-    app_version: &str,
-    publisher: &str,
-    install_dir: &Path,
-    main_exe_path: &Path,
-    uninstaller_exe_path: &Path,
-    estimated_size_kb: u32,
-) -> Result<(), String> {
+pub fn register_uninstall_entry(entry: &UninstallEntry<'_>) -> Result<(), String> {
     let subkey = format!(
         "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}",
-        app_id
+        entry.app_id
     );
     let subkey_w = to_wide(&subkey);
 
@@ -64,20 +68,23 @@ pub fn register_uninstall_entry(
             let _ = RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), 0, REG_DWORD, Some(&bytes));
         };
 
+        let unins_exe_str = entry.uninstaller_exe_path.to_string_lossy();
+        let install_dir_str = entry.install_dir.to_string_lossy();
         let uninstall_cmd = format!(
-            "\"{}\" --uninstall \"{}\"",
-            uninstaller_exe_path.display(),
-            install_dir.display()
+            "{} --uninstall {}",
+            quote_windows_arg(&unins_exe_str),
+            quote_windows_arg(&install_dir_str)
         );
+        let quiet_uninstall_cmd = format!("{} --quiet", uninstall_cmd);
 
-        set_sz("DisplayName", app_name);
-        set_sz("DisplayVersion", app_version);
-        set_sz("Publisher", publisher);
-        set_sz("InstallLocation", &install_dir.to_string_lossy());
-        set_sz("DisplayIcon", &main_exe_path.to_string_lossy());
+        set_sz("DisplayName", entry.app_name);
+        set_sz("DisplayVersion", entry.app_version);
+        set_sz("Publisher", entry.publisher);
+        set_sz("InstallLocation", &install_dir_str);
+        set_sz("DisplayIcon", &entry.main_exe_path.to_string_lossy());
         set_sz("UninstallString", &uninstall_cmd);
-        set_sz("QuietUninstallString", &uninstall_cmd);
-        set_dword("EstimatedSize", estimated_size_kb.max(1));
+        set_sz("QuietUninstallString", &quiet_uninstall_cmd);
+        set_dword("EstimatedSize", entry.estimated_size_kb.max(1));
         set_dword("NoModify", 1);
         set_dword("NoRepair", 1);
 
@@ -231,50 +238,119 @@ pub fn clean_empty_subdirectories(dir: &Path) {
     }
 }
 
-/// Verify if `path` is a safe dedicated application folder before attempting recursive tree removal.
+/// Lexically normalize a Windows path (resolving `.` and `..`, stripping `\\?\`, lowercasing)
+/// without requiring the target to exist on disk.
+fn normalize_windows_path(path: &Path) -> Option<(String, Vec<String>)> {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = raw.trim().trim_start_matches("\\\\?\\");
+    let p = Path::new(stripped);
+
+    let mut drive: Option<String> = None;
+    let mut has_root = false;
+    let mut segments: Vec<String> = Vec::new();
+
+    for comp in p.components() {
+        match comp {
+            Component::Prefix(pref) => {
+                drive = Some(pref.as_os_str().to_string_lossy().to_ascii_lowercase());
+            }
+            Component::RootDir => {
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                segments.pop()?;
+            }
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy().to_lowercase();
+                if !s.is_empty() {
+                    segments.push(s);
+                }
+            }
+        }
+    }
+
+    let drive_str = drive?;
+    if !has_root {
+        return None;
+    }
+
+    let full = if segments.is_empty() {
+        format!("{}\\", drive_str)
+    } else {
+        format!("{}\\{}", drive_str, segments.join("\\"))
+    };
+    Some((full, segments))
+}
+
+/// Verify if `path` is a safe dedicated application folder (never a drive root, top-level OS/data
+/// folder, Windows system subtree, or well-known user profile root).
 pub fn is_safe_application_folder(path: &Path) -> bool {
-    let components: Vec<_> = path.components().collect();
-    if components.len() < 3 {
+    // Reject any path containing `..` parent traversal segments outright.
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return false;
     }
 
-    let norm = path.to_string_lossy().to_lowercase().replace('/', "\\");
-    let norm = norm.trim_end_matches('\\');
-
-    let prohibited = [
-        "c:", "d:", "e:", "f:", "g:",
-        "c:\\windows",
-        "c:\\windows\\system32",
-        "c:\\program files",
-        "c:\\program files (x86)",
-        "c:\\programdata",
-        "c:\\users",
-    ];
-    if prohibited.iter().any(|&p| norm == p) {
+    let Some((norm, segments)) = normalize_windows_path(path) else {
         return false;
+    };
+
+    // Require at least two path levels below a drive root (e.g. `D:\Tools\MyApp` or
+    // `C:\Program Files\MyApp`). This blocks every drive root (`X:\`) and every top-level
+    // directory (`C:\Windows`, `D:\Windows`, `D:\Program Files`, `C:\Users`, `C:\Games`).
+    if segments.len() < 2 {
+        return false;
+    }
+
+    // Never allow any path inside a `Windows` root tree (e.g. `C:\Windows\System32`, `D:\Windows\...`).
+    if segments.first().map(|s| s.as_str()) == Some("windows") {
+        return false;
+    }
+
+    // Block exact matches against OS environment roots regardless of drive letter.
+    for env_var in [
+        "SYSTEMROOT",
+        "WINDIR",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMDATA",
+        "PUBLIC",
+    ] {
+        if let Ok(val) = std::env::var(env_var) {
+            if let Some((env_norm, _)) = normalize_windows_path(Path::new(&val)) {
+                if norm == env_norm {
+                    return false;
+                }
+                if matches!(env_var, "SYSTEMROOT" | "WINDIR")
+                    && norm.starts_with(&format!("{}\\", env_norm))
+                {
+                    return false;
+                }
+            }
+        }
     }
 
     if let Ok(userprofile) = std::env::var("USERPROFILE") {
-        let up_norm = userprofile.to_lowercase().replace('/', "\\");
-        let up_norm = up_norm.trim_end_matches('\\');
-        if norm == up_norm {
-            return false;
-        }
-        let user_roots = [
-            format!("{}\\desktop", up_norm),
-            format!("{}\\documents", up_norm),
-            format!("{}\\downloads", up_norm),
-            format!("{}\\pictures", up_norm),
-            format!("{}\\music", up_norm),
-            format!("{}\\videos", up_norm),
-            format!("{}\\appdata", up_norm),
-            format!("{}\\appdata\\local", up_norm),
-            format!("{}\\appdata\\locallow", up_norm),
-            format!("{}\\appdata\\roaming", up_norm),
-            format!("{}\\appdata\\local\\programs", up_norm),
-        ];
-        if user_roots.iter().any(|r| norm == r) {
-            return false;
+        if let Some((up_norm, _)) = normalize_windows_path(Path::new(&userprofile)) {
+            if norm == up_norm {
+                return false;
+            }
+            let user_roots = [
+                format!("{}\\desktop", up_norm),
+                format!("{}\\documents", up_norm),
+                format!("{}\\downloads", up_norm),
+                format!("{}\\pictures", up_norm),
+                format!("{}\\music", up_norm),
+                format!("{}\\videos", up_norm),
+                format!("{}\\appdata", up_norm),
+                format!("{}\\appdata\\local", up_norm),
+                format!("{}\\appdata\\locallow", up_norm),
+                format!("{}\\appdata\\roaming", up_norm),
+                format!("{}\\appdata\\local\\programs", up_norm),
+            ];
+            if user_roots.contains(&norm) {
+                return false;
+            }
         }
     }
 
@@ -378,22 +454,48 @@ pub fn execute_uninstall_steps(receipt: &UninstallReceipt) -> Vec<String> {
     logs
 }
 
-/// Schedule self-deletion of `unins000.exe` and empty `install_dir` after the uninstaller process exits.
+/// Schedule self-deletion of `unins000.exe` and (only if empty) `install_dir` after the uninstaller exits.
+/// Never runs `rmdir /S /Q` so untracked user data inside `install_dir` is never destroyed.
 pub fn schedule_self_delete(unins_exe: &Path, install_dir: &Path) {
-    let is_safe = is_safe_application_folder(install_dir);
-    let rmdir_cmd = if is_safe {
-        format!("rmdir /S /Q \"{}\"", install_dir.display())
+    let unins_str = unins_exe.to_string_lossy();
+    let dir_str = install_dir.to_string_lossy();
+
+    // Register a reboot-time deletion fallback for `unins000.exe` in case AV/OS locks delay removal.
+    let unins_w = to_wide(&unins_str);
+    unsafe {
+        let _ = MoveFileExW(
+            PCWSTR(unins_w.as_ptr()),
+            PCWSTR::null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        );
+    }
+
+    // Guard against embedded control chars or quotes that could break cmd.exe parsing.
+    let is_cmd_safe = |s: &str| !s.chars().any(|c| c == '"' || c.is_control());
+    if !is_cmd_safe(&unins_str) || !is_cmd_safe(&dir_str) {
+        return;
+    }
+
+    let rmdir_part = if is_safe_application_folder(install_dir) {
+        format!(" & rmdir \"{}\" 2>nul", dir_str)
     } else {
-        format!("rmdir \"{}\"", install_dir.display())
+        String::new()
     };
 
+    // Retry deletion up to 10 times (~10s) so slow process shutdown or AV scans do not leave unins000.exe behind.
+    // Once deleted, subsequent iterations short-circuit immediately via `if exist`.
     let cmd_args = format!(
-        "/C ping 127.0.0.1 -n 2 > nul & del /F /Q \"{}\" & {}",
-        unins_exe.display(),
-        rmdir_cmd
+        "/V:OFF /C for /L %i in (1,1,10) do @(if exist \"{}\" (del /F /Q \"{}\" 2>nul & if exist \"{}\" ping 127.0.0.1 -n 2 >nul)){}",
+        unins_str, unins_str, unins_str, rmdir_part
     );
+
+    let cmd_exe = std::env::var("ComSpec")
+        .ok()
+        .filter(|p| Path::new(p).is_file())
+        .unwrap_or_else(|| expand_env_strings("%SystemRoot%\\System32\\cmd.exe"));
+
     let op_w = to_wide("open");
-    let file_w = to_wide("cmd.exe");
+    let file_w = to_wide(&cmd_exe);
     let args_w = to_wide(&cmd_args);
     unsafe {
         let _ = ShellExecuteW(

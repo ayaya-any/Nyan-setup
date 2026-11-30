@@ -13,12 +13,13 @@
 use std::ffi::c_void;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::FreeLibrary;
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
-use windows::Win32::Foundation::FreeLibrary;
 use windows::Win32::System::LibraryLoader::{
     BeginUpdateResourceW, EndUpdateResourceW, FindResourceW, GetModuleHandleW, LoadLibraryExW,
     LoadResource, LockResource, SizeofResource, UpdateResourceW, LOAD_LIBRARY_AS_DATAFILE,
@@ -28,16 +29,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LR_DEFAULTCOLOR, RT_GROUP_ICON, RT_ICON,
 };
 
-/// Built-in default icon (identical to the one the `.rc` embeds).
+/// Built-in default icon fallback (only compiled into `.rdata` when `rc.exe` did not embed
+/// `resources/app.ico` into PE `.rsrc`, or during unit tests, avoiding ~181 KB duplication).
+#[cfg(any(not(nyan_embedded_rc_icon), test))]
 pub static APP_ICON_ICO: &[u8] = include_bytes!("../resources/app.ico");
 
 /// Resource language used by `resources/app.rc` (`LANGUAGE 9, 1` = en-US).
 const RES_LANG: u16 = 0x0409;
 /// Resource id of the icon group (`1 ICON ...` in `app.rc`).
 const ICON_GROUP_ID: usize = 1;
-/// Upper bound of `RT_ICON` ids that are purged before a custom icon is written.
-
+/// PNG magic header used to identify PNG-compressed frames inside `.ico` files.
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+static TEMP_STUB_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Frame sizes the UI may ask for.
 const UI_SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
@@ -88,11 +92,12 @@ pub fn parse_ico(bytes: &[u8]) -> Result<Vec<IcoFrame>, String> {
         let off = u32_at(bytes, e + 12).ok_or_else(bad)? as usize;
         let end = off.checked_add(size).ok_or_else(bad)?;
         let data = bytes.get(off..end).filter(|d| !d.is_empty()).ok_or_else(bad)?;
-        if !(data.starts_with(PNG_SIGNATURE) || u32_at(data, 0) == Some(40)) {
+        let is_png = data.starts_with(PNG_SIGNATURE);
+        let is_dib = data.len() >= 40 && u32_at(data, 0) == Some(40);
+        if !(is_png || is_dib) {
             return Err(format!("图标文件第 {} 个图像格式不受支持", i + 1));
         }
         let dim = |b: u8| if b == 0 { 256 } else { b as u32 };
-        let is_png = data.starts_with(PNG_SIGNATURE);
         frames.push(IcoFrame {
             width: dim(entry[0]),
             height: dim(entry[1]),
@@ -172,9 +177,14 @@ fn hicon_to_image(hicon: HICON) -> Option<IconImage> {
             let mut bgra = read_bits(hdc, info.hbmColor, w, h);
             if let Some(ref mut px) = bgra {
                 // Icons without an alpha channel carry their transparency in the AND mask.
-                if px.chunks_exact(4).all(|p| p[3] == 0) {
+                if px.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
                     if let Some(mask) = read_bits(hdc, info.hbmMask, w, h) {
-                        for (p, m) in px.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                        for (p, m) in px
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(mask.as_chunks::<4>().0.iter())
+                        {
                             p[3] = if m[0] == 0 { 255 } else { 0 };
                         }
                     }
@@ -266,11 +276,17 @@ fn finish(hicon: HICON) -> Option<IconImage> {
     img
 }
 
-/// Decode the running executable's own icon at `size` px (embedded resource, built-in fallback).
+/// Decode the running executable's own icon at `size` px (embedded resource, optional fallback).
 pub fn decode(size: u32) -> Option<IconImage> {
-    hicon_from_module(size)
-        .and_then(finish)
-        .or_else(|| decode_ico(APP_ICON_ICO, size))
+    let from_mod = hicon_from_module(size).and_then(finish);
+    #[cfg(any(not(nyan_embedded_rc_icon), test))]
+    {
+        from_mod.or_else(|| decode_ico(APP_ICON_ICO, size))
+    }
+    #[cfg(all(nyan_embedded_rc_icon, not(test)))]
+    {
+        from_mod
+    }
 }
 
 /// Decode an arbitrary `.ico` file image at `size` px (used for the Studio icon preview).
@@ -387,9 +403,11 @@ pub fn apply_icon_to_exe(exe_path: &Path, ico: &[u8]) -> Result<(), String> {
 pub fn apply_icon_to_stub_bytes(stub: &[u8], ico: &[u8]) -> Result<Vec<u8>, String> {
     parse_ico(ico)?; // fail early, before touching the disk
 
+    let seq = TEMP_STUB_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = std::env::temp_dir().join(format!(
-        "nyan_stub_{}_{}.exe",
+        "nyan_stub_{}_{}_{}.exe",
         std::process::id(),
+        seq,
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())

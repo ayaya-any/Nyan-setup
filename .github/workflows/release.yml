@@ -22,9 +22,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: clippy
 
       - name: Setup Rust cache
         uses: swatinem/rust-cache@v2
+
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run test suite
         run: cargo test --release --verbose

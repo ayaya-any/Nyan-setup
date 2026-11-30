@@ -14,19 +14,14 @@ fn default_exit_codes() -> Vec<i32> {
     vec![0, 1638, 3010]
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegHiveRoot {
+    #[default]
     Hklm,
     Hkcu,
     Hkcr,
     Hku,
-}
-
-impl Default for RegHiveRoot {
-    fn default() -> Self {
-        Self::Hklm
-    }
 }
 
 impl RegHiveRoot {
@@ -49,18 +44,13 @@ impl RegHiveRoot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegArchView {
     Default,
+    #[default]
     X64,
     X86,
-}
-
-impl Default for RegArchView {
-    fn default() -> Self {
-        Self::X64
-    }
 }
 
 impl RegArchView {
@@ -81,21 +71,16 @@ impl RegArchView {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckOperator {
     Exists,
     NotExists,
+    #[default]
     Equals,
     NotEquals,
     GreaterOrEqual,
     Contains,
-}
-
-impl Default for CheckOperator {
-    fn default() -> Self {
-        Self::Equals
-    }
 }
 
 impl CheckOperator {
@@ -309,19 +294,14 @@ impl PrerequisiteRule {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessConflictPolicy {
     /// 自动静默结束正在运行的目标程序进程并继续安装
+    #[default]
     AutoKill,
     /// 弹出提示窗口列出占用的进程，提供「重试」与「结束进程并重试」两种选择
     PromptUser,
-}
-
-impl Default for ProcessConflictPolicy {
-    fn default() -> Self {
-        Self::AutoKill
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -490,6 +470,7 @@ pub enum InstallProgressEvent {
     RunningPrerequisite(String),
     CreatingShortcuts,
     RegisteringUninstaller,
+    Log(String),
     Completed {
         install_dir: PathBuf,
     },

@@ -5,21 +5,23 @@ use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows::core::{Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, MAX_PATH};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, FileSaveDialog, FOLDERID_Desktop, FOLDERID_Programs, IFileOpenDialog,
-    IFileSaveDialog, IShellItem, IShellLinkW, SHGetKnownFolderPath, ShellExecuteW, ShellLink,
-    FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, KF_FLAG_DEFAULT,
-    SIGDN_FILESYSPATH,
+    IFileSaveDialog, IShellItem, IShellLinkW, SHCreateItemFromParsingName, SHGetKnownFolderPath,
+    ShellExecuteW, ShellLink, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, MB_ICONINFORMATION, MB_OK, SW_SHOWNORMAL,
@@ -27,33 +29,122 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const CF_UNICODETEXT: u32 = 13;
 
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init_sta() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        // S_OK (0) or S_FALSE (1) both increment the thread COM init count and require CoUninitialize.
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+unsafe fn take_cotask_pwstr(pwstr: PWSTR) -> Option<String> {
+    if pwstr.0.is_null() {
+        return None;
+    }
+    let res = pwstr.to_string().ok();
+    CoTaskMemFree(Some(pwstr.0 as *const _));
+    res
+}
+
 pub fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-pub fn expand_install_path(raw: &str) -> PathBuf {
-    let mut result = raw.to_string();
-    let vars = [
-        "LOCALAPPDATA",
-        "APPDATA",
-        "PROGRAMFILES",
-        "PROGRAMFILES(X86)",
-        "USERPROFILE",
-        "TEMP",
-    ];
-    for var in vars {
-        let token = format!("%{}%", var);
-        if result.to_uppercase().contains(&token) {
-            if let Ok(val) = env::var(var) {
-                // Case-insensitive replacement
-                let upper = result.to_uppercase();
-                if let Some(pos) = upper.find(&token) {
-                    result.replace_range(pos..pos + token.len(), &val);
+/// Quote a single argument according to Windows `CommandLineToArgvW` rules.
+/// Properly escapes embedded quotes and backslashes (including trailing backslashes).
+pub fn quote_windows_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
                 }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push(ch);
+                backslashes = 0;
             }
         }
     }
-    PathBuf::from(result)
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Sanitize an application name for use as a Windows file/folder name (e.g., `.lnk` shortcuts).
+pub fn sanitize_filename(raw: &str) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    if cleaned.is_empty() {
+        "Application".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Expand all Windows `%VAR%` environment variables using Win32 `ExpandEnvironmentStringsW`.
+pub fn expand_env_strings(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let src_w = to_wide(raw);
+    unsafe {
+        let needed = ExpandEnvironmentStringsW(PCWSTR(src_w.as_ptr()), None);
+        if needed == 0 {
+            return raw.to_string();
+        }
+        let mut buf = vec![0u16; needed as usize + 1];
+        let written = ExpandEnvironmentStringsW(PCWSTR(src_w.as_ptr()), Some(&mut buf));
+        if written == 0 || written as usize > buf.len() {
+            return raw.to_string();
+        }
+        let end = buf
+            .iter()
+            .take(written as usize)
+            .position(|&c| c == 0)
+            .unwrap_or((written as usize).saturating_sub(1));
+        String::from_utf16_lossy(&buf[..end])
+    }
+}
+
+pub fn expand_install_path(raw: &str) -> PathBuf {
+    PathBuf::from(expand_env_strings(raw))
 }
 
 /// Query free bytes and total bytes on the disk volume hosting `target_path`.
@@ -100,8 +191,8 @@ pub fn query_disk_space(target_path: &Path) -> Option<(u64, u64)> {
 
 /// Open modern Win32 IFileOpenDialog to pick a folder.
 pub fn pick_folder_dialog(owner: HWND, title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
+    let _com = ComGuard::init_sta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
 
@@ -112,7 +203,28 @@ pub fn pick_folder_dialog(owner: HWND, title: &str, initial_dir: Option<&Path>) 
         let title_w = to_wide(title);
         let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
 
-        let _ = initial_dir;
+        if let Some(dir) = initial_dir {
+            let mut probe = dir.to_path_buf();
+            while !probe.exists() {
+                if let Some(p) = probe.parent() {
+                    if p.as_os_str().is_empty() {
+                        break;
+                    }
+                    probe = p.to_path_buf();
+                } else {
+                    break;
+                }
+            }
+            if probe.is_dir() {
+                let dir_w = to_wide(&probe.to_string_lossy());
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+                    PCWSTR(dir_w.as_ptr()),
+                    None,
+                ) {
+                    let _ = dialog.SetFolder(&item);
+                }
+            }
+        }
 
         if dialog.Show(owner).is_err() {
             return None;
@@ -120,8 +232,7 @@ pub fn pick_folder_dialog(owner: HWND, title: &str, initial_dir: Option<&Path>) 
 
         let item: IShellItem = dialog.GetResult().ok()?;
         let path_pwstr: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path_str = path_pwstr.to_string().ok()?;
-        windows::Win32::System::Com::CoTaskMemFree(Some(path_pwstr.0 as *const _));
+        let path_str = take_cotask_pwstr(path_pwstr)?;
         Some(PathBuf::from(path_str))
     }
 }
@@ -133,8 +244,8 @@ pub fn pick_open_file_dialog(
     filter_name: &str,
     filter_pattern: &str,
 ) -> Option<PathBuf> {
+    let _com = ComGuard::init_sta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
 
@@ -155,16 +266,15 @@ pub fn pick_open_file_dialog(
 
         let item: IShellItem = dialog.GetResult().ok()?;
         let path_pwstr: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path_str = path_pwstr.to_string().ok()?;
-        windows::Win32::System::Com::CoTaskMemFree(Some(path_pwstr.0 as *const _));
+        let path_str = take_cotask_pwstr(path_pwstr)?;
         Some(PathBuf::from(path_str))
     }
 }
 
 /// Open modern Win32 IFileSaveDialog to pick an output `.exe` path.
 pub fn pick_save_exe_dialog(owner: HWND, title: &str, default_filename: &str) -> Option<PathBuf> {
+    let _com = ComGuard::init_sta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
 
@@ -195,8 +305,7 @@ pub fn pick_save_exe_dialog(owner: HWND, title: &str, default_filename: &str) ->
 
         let item: IShellItem = dialog.GetResult().ok()?;
         let path_pwstr: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path_str = path_pwstr.to_string().ok()?;
-        windows::Win32::System::Com::CoTaskMemFree(Some(path_pwstr.0 as *const _));
+        let path_str = take_cotask_pwstr(path_pwstr)?;
         Some(PathBuf::from(path_str))
     }
 }
@@ -209,8 +318,7 @@ pub fn get_known_folder_path(is_desktop: bool) -> Option<PathBuf> {
             &FOLDERID_Programs
         };
         let pwstr = SHGetKnownFolderPath(rfid, KF_FLAG_DEFAULT, HANDLE::default()).ok()?;
-        let s = pwstr.to_string().ok()?;
-        windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _));
+        let s = take_cotask_pwstr(pwstr)?;
         Some(PathBuf::from(s))
     }
 }
@@ -226,8 +334,8 @@ pub fn create_shell_shortcut(
         let _ = fs::create_dir_all(parent);
     }
 
+    let _com = ComGuard::init_sta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let shell_link: IShellLinkW =
             CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("初始化 IShellLinkW 失败: {}", e))?;
@@ -369,11 +477,11 @@ pub fn create_demo_app_directory(base_dir: &Path) -> Result<(PathBuf, String), S
 
     // Copy pure stub as `NyanApp.exe` and also create a marker `nyan_demo_app.json`
     // so when `NyanApp.exe` is double-clicked, it recognizes it's the demo target app!
-    if let Ok(cur_exe) = env::current_exe() {
-        if let Ok(stub) = extract_pure_stub_bytes(&cur_exe) {
-            let _ = fs::write(demo_src.join("NyanApp.exe"), stub);
-        }
-    }
+    let cur_exe = env::current_exe().map_err(|e| format!("无法获取当前程序路径: {}", e))?;
+    let stub = extract_pure_stub_bytes(&cur_exe)
+        .map_err(|e| format!("提取演示程序 Stub 失败: {}", e))?;
+    fs::write(demo_src.join("NyanApp.exe"), stub)
+        .map_err(|e| format!("写入演示主程序 NyanApp.exe 失败: {}", e))?;
 
     fs::write(
         demo_src.join("nyan_demo_app.json"),
@@ -408,6 +516,5 @@ pub fn create_demo_app_directory(base_dir: &Path) -> Result<(PathBuf, String), S
     fs::write(demo_src.join("assets").join("resources.pak"), sample_asset)
         .map_err(|e| e.to_string())?;
 
-    let _ = MAX_PATH;
     Ok((demo_src, "NyanApp.exe".to_string()))
 }
