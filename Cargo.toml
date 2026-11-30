@@ -1,6 +1,6 @@
 [package]
 name = "nyan-setup"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 rust-version = "1.88"
 description = "Material Design Installer Builder & Self-Extracting Setup Wizard powered by Rust + Win32 Direct2D (Static CRT)"

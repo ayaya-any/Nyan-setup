@@ -135,7 +135,7 @@ my-project/
 | `app_version` | `string` | 否 | `"1.0.0"` | 应用版本号（如 `"1.2.0"`）。 |
 | `publisher` | `string` | 否 | `"Nyan Softworks Inc."` | 发布者/公司名称（写入系统“应用和功能”卸载信息）。 |
 | `main_exe` | `string` | 否 | `"NyanApp.exe"` | 主程序相对于 `source_dir` 的路径（如 `"MyApp.exe"` 或 `"bin\\MyApp.exe"`），用于创建快捷方式、提取应用图标及安装完成后立即启动。 |
-| `default_install_dir` | `string` | 否 | `"%LOCALAPPDATA%\\Programs\\<app_name>"` | 默认安装路径。通过 Win32 `ExpandEnvironmentStringsW` 支持任意 Windows 环境变量展开（如 `%LOCALAPPDATA%`、`%APPDATA%`、`%PROGRAMFILES%`、`%PROGRAMFILES(X86)%`、`%USERPROFILE%`、`%PROGRAMDATA%`、`%TEMP%` 等）。 |
+| `default_install_dir` | `string` | 否 | `"%LOCALAPPDATA%\\Programs\\<app_name>"` | 默认安装路径。通过 Win32 `ExpandEnvironmentStringsW` 支持任意 Windows 环境变量展开（如 `%LOCALAPPDATA%`、`%APPDATA%`、`%PROGRAMFILES%`、`%PROGRAMFILES(X86)%`、`%USERPROFILE%`、`%PROGRAMDATA%`、`%TEMP%` 等）；安装向导与卸载器均会拦截盘符根、系统目录及公共分类根，支持 `D:\MyApp` 等独立应用目录。 |
 | `installer_icon` | `string \| null` | 否 | `null` | 自定义 `.ico` 图标文件路径（支持 32bpp DIB / PNG 帧格式）。留空 `null` 时使用内置原创 Q 版二次元赛璐璐多分辨率图标（`resources/app.ico`，16–256px 共 7 帧）；指定后将在打包时直接替换安装包 `.exe` 与卸载器 `unins000.exe` 的 PE 原生图标资源（`RT_GROUP_ICON` / `RT_ICON`），并同步生效于 Direct2D 标题栏与向导品牌卡片。 |
 | `compression_level` | `number` | 否 | `6` | 固实 LZMA2 压缩等级，取值范围 `1` ~ `9`（数值越大压缩率越高、字典越大，推荐 `6` ~ `9`）。 |
 | `create_desktop_shortcut` | `boolean` | 否 | `true` | 安装向导中“在桌面创建快捷方式”选项的默认勾选状态。 |
@@ -250,7 +250,7 @@ my-project/
 
 #### 动作 3：弹窗提示用户并中止安装 (`"kind": "prompt_and_abort"`)
 
-在开始解压文件前进行前置拦截。若条件不满足，则弹出提示框展示 `message`；若配置了 `download_url`，将询问用户是否立即调用默认浏览器打开该下载页面，并安全中止安装。
+在开始解压文件前进行前置拦截。若条件不满足，则弹出提示框展示 `message`；若配置了合法的 `http://` 或 `https://` `download_url`（拒绝非 HTTP(S) 协议以防命令注入），将询问用户是否立即调用默认浏览器打开该下载页面，并安全中止安装。
 
 ```json
 "action": {
@@ -271,7 +271,7 @@ my-project/
 即使在 `package.json` 中省略 `services`（或保持 `"services": []`），安装器与卸载器也会通过以下双重机制自动发现归属当前应用的系统服务：
 
 1. **注册表 `Services` 路径反查**：
-   在通过安全应用目录校验的前提下，自动扫描 `HKLM\SYSTEM\CurrentControlSet\Services` 下的 Win32 服务（排除底层内核驱动），凡是 `ImagePath`（或 NSSM / `srvany` 包装器的 `Parameters\Application`、`Parameters\AppDirectory`）指向当前安装目录 `install_dir` 内部的服务，均会被自动识别。
+   在通过安全应用目录校验的前提下，自动扫描 `HKLM\SYSTEM\CurrentControlSet\Services` 下的 Win32 服务（排除底层内核驱动），凡是 `ImagePath`（或 NSSM / `srvany` 包装器的 `Parameters\Application`、`Parameters\AppDirectory`、`Parameters\AppParameters`）指向当前安装目录 `install_dir` 内部的服务，均会被自动识别。
 2. **Windows Restart Manager (`Rstrtmgr.dll`) 实时锁检测**：
    当目录下的 `.exe` 或 `.dll` 被运行中的服务锁定时，Restart Manager 会直接识别出 `RmService` 并提取其系统服务短名称（`strServiceShortName`）。
 
@@ -291,8 +291,8 @@ my-project/
   3. **更新后**：自动调用 `StartServiceW` 将更新前正在运行的服务恢复启动。
 - **卸载清理（Uninstall）**：
   1. 自动汇总卸载清单（`unins000.dat`）记录的服务与实时扫描安装目录发现的服务；
-  2. 先停止服务并等待完全退出（`SERVICE_STOPPED`），再调用 Win32 `DeleteService` 将服务从 SCM 中注销（由 SCM 在句柄关闭后安全清理对应服务注册表项）；
-  3. 最后执行常规进程清理、已追踪文件与空目录移除（保留未追踪用户数据）。
+  2. 先停止服务并等待完全退出（`SERVICE_STOPPED`；超时强杀兜底仅针对独占进程服务，永不误杀 `svchost.exe` 等共享宿主），再调用 Win32 `DeleteService` 将服务从 SCM 中注销（由 SCM 在句柄关闭后安全清理对应服务注册表项）；
+  3. 最后执行常规进程清理（自动跳过 `explorer.exe`、`svchost.exe` 与 `RmCritical` 等系统关键进程）、已追踪文件与空目录移除（保留未追踪用户数据）；同时支持通过 `unins000.exe --uninstall <目录> --quiet`（或 `/S`）执行无界面静默卸载。
 - **按需静默 UAC 提权**：
   普通无服务应用全程无需 UAC 提权。覆盖更新启动时，如果检测到有关联服务正在运行且当前 Windows 账户属于管理员组，安装器会先通过 `runas` 重新启动自身并只请求一次 UAC；停止服务、覆写文件和恢复启动都在这个已提权进程内完成，不会再弹第二次。全新安装、没有运行中服务的更新，以及使用标准用户账户时不会做整体提权（标准用户仍按原方式按需请求管理员凭据）。卸载器在删除关联服务时仍按需请求一次 UAC，无需关闭或重启当前向导窗口。
 
