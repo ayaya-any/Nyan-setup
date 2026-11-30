@@ -49,10 +49,12 @@ jobs:
           # 2. Generate a template package.sample.json configuration file
           $ConfigSample = Join-Path $DistDir "package.sample.json"
           & "target/release/nyan-setup.exe" init-config $ConfigSample | Out-Default
+          if ($LASTEXITCODE -ne 0) { throw "init-config failed with exit code $LASTEXITCODE" }
 
           # 3. Build a standalone demo installer Setup executable
           $DemoInstaller = Join-Path $DistDir "NyanStudioApp_Demo_Setup.exe"
           & "target/release/nyan-setup.exe" build-demo $DemoInstaller | Out-Default
+          if ($LASTEXITCODE -ne 0) { throw "build-demo failed with exit code $LASTEXITCODE" }
 
           # 4. Pack a ZIP archive bundle containing executable, config template, and docs
           $ZipBundle = Join-Path $DistDir "nyan-setup-$Tag-windows-x86_64.zip"

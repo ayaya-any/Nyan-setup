@@ -1287,3 +1287,59 @@ fn test_self_delete_cmd_args_and_uninstall_traversal_guard() {
 
     let _ = fs::remove_dir_all(&temp_root);
 }
+
+#[test]
+fn test_contains_path_with_boundary_utf8_and_unsafe_install_dir_uninstall() {
+    // 1. Non-ASCII prefix/suffix must never panic on UTF-8 char boundaries
+    assert!(!registry_clean::contains_path_with_boundary(
+        r"中文应用其他\app.exe",
+        "中文应用"
+    ));
+    assert!(!registry_clean::contains_path_with_boundary(
+        r"我的中文应用\app.exe",
+        "中文应用"
+    ));
+    assert!(registry_clean::contains_path_with_boundary(
+        r"c:\工具\中文应用\app.exe",
+        "中文应用"
+    ));
+    assert!(registry_clean::contains_path_with_boundary(
+        r"中文应用其他\中文应用\app.exe",
+        "中文应用"
+    ));
+    assert!(!registry_clean::contains_path_with_boundary(
+        r"c:\tools\myapp.bak\app.exe",
+        r"c:\tools\myapp"
+    ));
+
+    // 2. Service process tagged both with service name and RM_CRITICAL remains protected
+    assert!(process::is_protected_system_process(
+        "critical_svc.exe [服务: CriticalSvc] [系统关键进程]"
+    ));
+
+    // 3. execute_uninstall_steps must refuse to delete files when install_dir is empty/unsafe
+    for unsafe_dir in ["", ".", r"C:\Windows", r"C:\Windows\System32"] {
+        let receipt = UninstallReceipt {
+            app_id: String::new(),
+            app_name: String::new(),
+            app_version: "1.0.0".to_string(),
+            publisher: String::new(),
+            install_dir: unsafe_dir.to_string(),
+            installed_files: vec!["Cargo.toml".to_string(), "kernel32.dll".to_string()],
+            desktop_shortcut: None,
+            start_menu_shortcut: None,
+            registry_key_created: false,
+            services: Vec::new(),
+        };
+        let logs = execute_uninstall_steps(&receipt);
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("已跳过不安全的安装根目录清理")),
+            "Unsafe install_dir `{}` must be skipped: {:?}",
+            unsafe_dir,
+            logs
+        );
+    }
+    // Verify workspace Cargo.toml was untouched even when `install_dir` was "" or "."
+    assert!(Path::new("Cargo.toml").exists());
+}

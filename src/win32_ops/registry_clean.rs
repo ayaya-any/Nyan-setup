@@ -37,7 +37,12 @@ pub(crate) fn contains_path_with_boundary(haystack_lower: &str, path_lower: &str
     while let Some(rel) = haystack_lower[start..].find(path_lower) {
         let pos = start + rel;
         let end = pos + path_lower.len();
-        let before_ok = pos == 0 || starts_with_sep || !bytes[pos - 1].is_ascii_alphanumeric();
+        let before_ok = pos == 0
+            || starts_with_sep
+            || !haystack_lower[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
         let quoted_start = pos > 0 && matches!(bytes[pos - 1], b'"' | b'\'');
         let after_ok = if end == bytes.len() {
             true
@@ -57,7 +62,12 @@ pub(crate) fn contains_path_with_boundary(haystack_lower: &str, path_lower: &str
         if before_ok && after_ok {
             return true;
         }
-        start = pos + 1;
+        let step = haystack_lower[pos..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        start = pos + step;
     }
     false
 }
@@ -662,7 +672,7 @@ fn clean_start_menu_tile_properties(
         .trim_end_matches('\\')
         .to_string();
 
-    if !clean_install_dir.is_empty() {
+    if !install_dir_norm.is_empty() && !clean_install_dir.is_empty() {
         if let Some(colon_pos) = clean_install_dir.find(':') {
             let drive = &clean_install_dir[..colon_pos + 1];
             let rest = clean_install_dir[colon_pos + 1..].trim_start_matches('\\');
@@ -826,12 +836,17 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
     let app_id = receipt.app_id.trim();
     let app_name = receipt.app_name.trim();
     let publisher = receipt.publisher.trim();
-    let install_dir_norm = receipt
-        .install_dir
-        .to_lowercase()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_string();
+    let install_dir_norm =
+        if super::uninstall::is_safe_application_folder(Path::new(&receipt.install_dir)) {
+            receipt
+                .install_dir
+                .to_lowercase()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_string()
+        } else {
+            String::new()
+        };
 
     let hives = [(HKEY_CURRENT_USER, "HKCU"), (HKEY_LOCAL_MACHINE, "HKLM")];
     let access_views = [

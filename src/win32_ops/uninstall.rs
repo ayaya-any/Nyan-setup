@@ -387,52 +387,60 @@ fn is_safe_shortcut_to_remove(shortcut_path: &Path, is_desktop: bool) -> bool {
 pub fn execute_uninstall_steps(receipt: &UninstallReceipt) -> Vec<String> {
     let mut logs = Vec::new();
     let install_dir = PathBuf::from(&receipt.install_dir);
+    let safe_install_dir = is_safe_application_folder(&install_dir);
 
-    // 0.a Stop and delete any associated Windows Services (auto-discovered in `install_dir` + explicit `receipt.services`)
-    let svc_logs = super::service::stop_and_delete_application_services(
-        &install_dir,
-        &receipt.installed_files,
-        &receipt.services,
-    );
-    for l in svc_logs {
-        logs.push(l);
-    }
+    if safe_install_dir {
+        // 0.a Stop and delete any associated Windows Services (auto-discovered in `install_dir` + explicit `receipt.services`)
+        let svc_logs = super::service::stop_and_delete_application_services(
+            &install_dir,
+            &receipt.installed_files,
+            &receipt.services,
+        );
+        for l in svc_logs {
+            logs.push(l);
+        }
 
-    // 0.b Terminate any running application processes in `install_dir` so `.exe`/`.dll` files are not locked
-    let exe_files: Vec<String> = receipt
-        .installed_files
-        .iter()
-        .filter(|f| f.to_ascii_lowercase().ends_with(".exe"))
-        .cloned()
-        .collect();
-    let killed_logs = terminate_running_target_processes(&install_dir, &exe_files);
-    for l in killed_logs {
-        logs.push(l);
-    }
+        // 0.b Terminate any running application processes in `install_dir` so `.exe`/`.dll` files are not locked
+        let exe_files: Vec<String> = receipt
+            .installed_files
+            .iter()
+            .filter(|f| f.to_ascii_lowercase().ends_with(".exe"))
+            .cloned()
+            .collect();
+        let killed_logs = terminate_running_target_processes(&install_dir, &exe_files);
+        for l in killed_logs {
+            logs.push(l);
+        }
 
-    // 1. Delete installed files & directories (strictly validated against path traversal)
-    for rel in receipt.installed_files.iter().rev() {
-        let Ok(clean_rel) = crate::package::sanitize_relative_path(rel) else {
-            logs.push(format!("已跳过不安全的卸载清单路径: {}", rel));
-            continue;
-        };
-        let target = install_dir.join(&clean_rel);
-        if target.exists() {
-            if target.is_dir() {
-                let _ = fs::remove_dir(&target);
-            } else if fs::remove_file(&target).is_ok() {
-                logs.push(format!("已移除文件: {}", rel));
+        // 1. Delete installed files & directories (strictly validated against unsafe root & path traversal)
+        for rel in receipt.installed_files.iter().rev() {
+            let Ok(clean_rel) = crate::package::sanitize_relative_path(rel) else {
+                logs.push(format!("已跳过不安全的卸载清单路径: {}", rel));
+                continue;
+            };
+            let target = install_dir.join(&clean_rel);
+            if target.exists() {
+                if target.is_dir() {
+                    let _ = fs::remove_dir(&target);
+                } else if fs::remove_file(&target).is_ok() {
+                    logs.push(format!("已移除文件: {}", rel));
+                }
+            }
+            // Try removing empty parent subdirectories
+            if let Some(parent) = target.parent() {
+                if parent != install_dir {
+                    let _ = fs::remove_dir(parent);
+                }
             }
         }
-        // Try removing empty parent subdirectories
-        if let Some(parent) = target.parent() {
-            if parent != install_dir {
-                let _ = fs::remove_dir(parent);
-            }
-        }
+        // Clean any empty nested subdirectories left behind
+        clean_empty_subdirectories(&install_dir);
+    } else {
+        logs.push(format!(
+            "已跳过不安全的安装根目录清理: {}",
+            receipt.install_dir
+        ));
     }
-    // Clean any empty nested subdirectories left behind
-    clean_empty_subdirectories(&install_dir);
 
     // 2. Delete shortcuts & Start Menu application folder
     if let Some(ref desk) = receipt.desktop_shortcut {
@@ -449,12 +457,27 @@ pub fn execute_uninstall_steps(receipt: &UninstallReceipt) -> Vec<String> {
             }
             if let Some(parent) = p.parent() {
                 if let Some(prog_dir) = get_known_folder_path(false) {
-                    if parent != prog_dir && parent.starts_with(&prog_dir) {
-                        // Try removing any lingering auxiliary `.lnk` files in this dedicated app folder
+                    let is_dedicated_subfolder = match (
+                        normalize_windows_path(parent),
+                        normalize_windows_path(&prog_dir),
+                    ) {
+                        (Some((parent_norm, _)), Some((prog_norm, _))) => {
+                            parent_norm != prog_norm
+                                && parent_norm.starts_with(&format!("{}\\", prog_norm))
+                        }
+                        _ => false,
+                    };
+                    if is_dedicated_subfolder {
+                        // Only remove lingering `.lnk` files in this dedicated app folder; never delete arbitrary files.
                         if let Ok(entries) = fs::read_dir(parent) {
                             for entry in entries.flatten() {
                                 let ep = entry.path();
-                                if ep.is_file() {
+                                let is_lnk = ep
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| e.eq_ignore_ascii_case("lnk"))
+                                    .unwrap_or(false);
+                                if ep.is_file() && is_lnk {
                                     let _ = fs::remove_file(&ep);
                                 }
                             }
@@ -477,9 +500,11 @@ pub fn execute_uninstall_steps(receipt: &UninstallReceipt) -> Vec<String> {
     }
 
     // 4. Delete unins000.dat
-    let dat_path = install_dir.join(UNINSTALL_DATA_FILE);
-    if dat_path.exists() {
-        let _ = fs::remove_file(&dat_path);
+    if safe_install_dir {
+        let dat_path = install_dir.join(UNINSTALL_DATA_FILE);
+        if dat_path.exists() {
+            let _ = fs::remove_file(&dat_path);
+        }
     }
 
     logs.push("卸载清理操作已完成。".to_string());

@@ -340,7 +340,8 @@ pub(crate) fn query_restart_manager_locking_processes(
             && !exe_name.to_ascii_lowercase().contains("explorer.exe")
         {
             exe_name = format!("{} [Windows Explorer]", exe_name);
-        } else if info.application_type == RM_CRITICAL && pid != cur_pid {
+        }
+        if info.application_type == RM_CRITICAL && pid != cur_pid {
             exe_name = format!("{} [系统关键进程]", exe_name);
         }
         if !results.iter().any(|(p, _)| *p == pid) {
@@ -357,6 +358,9 @@ pub(crate) fn query_restart_manager_locking_services(
     candidate_files: &[String],
 ) -> Vec<String> {
     let mut services = Vec::new();
+    if !super::uninstall::is_safe_application_folder(target_install_dir) {
+        return services;
+    }
     let locked_files = collect_locked_files_in_dir(target_install_dir, candidate_files);
     for info in query_restart_manager_raw(&locked_files) {
         let svc_short = utf16_field_to_string(&info.str_service_short_name);
@@ -384,7 +388,9 @@ pub fn find_running_target_processes(
     candidate_files: &[String],
 ) -> Vec<(u32, String)> {
     let mut found = Vec::new();
-    if !target_install_dir.exists() {
+    if !target_install_dir.exists()
+        || !super::uninstall::is_safe_application_folder(target_install_dir)
+    {
         return found;
     }
 

@@ -305,14 +305,19 @@ my-project/
 ```powershell
 $ErrorActionPreference = "Stop"
 
+# 注意：Release 产物为 GUI 子系统（windows_subsystem = "windows"），
+# 在 PowerShell 脚本中需通过 `| Out-Default`（或 `Start-Process -Wait -PassThru`）同步等待执行完毕并检查 $LASTEXITCODE。
+
 # 1. 使用配置文件构建单文件安装包
-.\target\release\nyan-setup.exe pack --config .\package.json --output .\dist\MyApp_Setup.exe
+.\target\release\nyan-setup.exe pack --config .\package.json --output .\dist\MyApp_Setup.exe | Out-Default
+if ($LASTEXITCODE -ne 0) { throw "打包失败 (退出码: $LASTEXITCODE)" }
 
 # 2. 命令行无界面解压并执行全量文件 CRC32 校验
 $VerifyDir = Join-Path $env:TEMP "nyan_verify_test"
 if (Test-Path $VerifyDir) { Remove-Item -Recurse -Force $VerifyDir }
 
-.\dist\MyApp_Setup.exe --extract-to $VerifyDir
+.\dist\MyApp_Setup.exe --extract-to $VerifyDir | Out-Default
+if ($LASTEXITCODE -ne 0) { throw "安装包自校验失败 (退出码: $LASTEXITCODE)" }
 
 # 3. 清理临时校验目录
 Remove-Item -Recurse -Force $VerifyDir
