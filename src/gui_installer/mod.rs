@@ -13,9 +13,9 @@ use crate::package::{
 use crate::win32_ops::{
     create_shell_shortcut, detect_existing_installation, execute_uninstall_steps,
     expand_install_path, find_running_target_processes, get_known_folder_path,
-    is_current_process_elevated, query_disk_space, register_uninstall_entry, sanitize_filename,
-    terminate_running_target_processes, write_uninstaller_files, ExistingInstallInfo,
-    UninstallEntry,
+    is_current_process_elevated, is_safe_application_folder, query_disk_space,
+    register_uninstall_entry, sanitize_filename, terminate_running_target_processes,
+    write_uninstaller_files, ExistingInstallInfo, UninstallEntry,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -295,9 +295,18 @@ impl InstallerWindowState {
         }
     }
 
+    pub fn resolved_install_dir(&self) -> PathBuf {
+        expand_install_path(self.install_dir_input.trim())
+    }
+
+    pub fn is_install_dir_safe(&self) -> bool {
+        let trimmed = self.install_dir_input.trim();
+        !trimmed.is_empty() && is_safe_application_folder(&expand_install_path(trimmed))
+    }
+
     pub fn refresh_disk_space(&mut self) {
         self.cancel_pending_path_refresh();
-        let p = PathBuf::from(self.install_dir_input.trim());
+        let p = self.resolved_install_dir();
         self.disk_space = query_disk_space(&p);
         if let WizardMode::Installer { ref manifest, .. } = self.mode {
             self.existing_install = detect_existing_installation(&manifest.config.app_id, &p);
@@ -340,6 +349,9 @@ impl InstallerWindowState {
     }
 
     pub fn try_begin_installation(&mut self) {
+        if !self.is_install_dir_safe() {
+            return;
+        }
         self.refresh_disk_space();
         let policy = match &self.mode {
             WizardMode::Installer { manifest, .. } => manifest.config.process_conflict_policy,
@@ -360,7 +372,7 @@ impl InstallerWindowState {
     }
 
     pub fn terminate_occupying_processes(&mut self) {
-        let target_dir = PathBuf::from(self.install_dir_input.trim());
+        let target_dir = self.resolved_install_dir();
         if let WizardMode::Installer { ref manifest, .. } = self.mode {
             let candidate_files = candidate_files_for_manifest(manifest);
             let (stopped_svcs, _) = crate::win32_ops::stop_services_for_update(
@@ -434,7 +446,7 @@ impl InstallerWindowState {
             _ => return,
         };
 
-        let target_dir = PathBuf::from(self.install_dir_input.trim());
+        let target_dir = self.resolved_install_dir();
         let create_desk = self.opt_desktop_shortcut;
         let create_menu = self.opt_start_menu_shortcut;
         let reg_unins = self.opt_register_uninstaller;

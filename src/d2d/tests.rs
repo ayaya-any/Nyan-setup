@@ -112,3 +112,48 @@ fn test_studio_build_logs_cache_invalidates_on_same_length_rebuild() {
     let updated_first = studio.wrapped_build_logs_cache.borrow().2[0].1.clone();
     assert_eq!(updated_first, "[开始构建] Rebuild #2");
 }
+
+#[test]
+fn test_installer_install_dir_safety_validation() {
+    let d2d = D2DRenderer::new().expect("D2D Init");
+    let manifest = crate::package::PackageManifest {
+        config: crate::package::PackageConfig::default(),
+        files: vec![],
+        total_uncompressed_bytes: 1024,
+        total_compressed_bytes: 512,
+        dict_size: 4096,
+    };
+    let mut inst = crate::gui_installer::InstallerWindowState::new_installer(
+        d2d,
+        std::path::PathBuf::from("Setup.exe"),
+        manifest,
+    );
+    assert!(inst.is_install_dir_safe());
+
+    inst.install_dir_input = r"D:\Nyan Studio App".to_string();
+    assert!(inst.is_install_dir_safe());
+
+    for unsafe_dir in [
+        "",
+        r"C:\",
+        r"C:\Windows",
+        r"C:\Program Files",
+        r"relative\app",
+    ] {
+        inst.step = crate::gui_installer::WizardStep::CustomOptions;
+        inst.install_dir_input = unsafe_dir.to_string();
+        assert!(
+            !inst.is_install_dir_safe(),
+            "`{}` must be rejected as unsafe install dir",
+            unsafe_dir
+        );
+        inst.try_begin_installation();
+        assert_eq!(
+            inst.step,
+            crate::gui_installer::WizardStep::CustomOptions,
+            "try_begin_installation must not start for unsafe dir `{}`",
+            unsafe_dir
+        );
+        inst.draw();
+    }
+}

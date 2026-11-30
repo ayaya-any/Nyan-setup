@@ -1,7 +1,7 @@
 use super::{InstallerWindowState, WizardMode, WizardStep};
 use crate::d2d::{rgba, D2DRenderer, MaterialPalette, RectF, ThemeMode};
 use crate::win32_ops::{get_clipboard_text, pick_folder_dialog, set_clipboard_text, shell_open};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME,
@@ -139,6 +139,7 @@ impl InstallerWindowState {
                 } else if btn_quick.contains(x, y)
                     && self.license_accepted
                     && self.has_enough_disk_space()
+                    && self.is_install_dir_safe()
                 {
                     self.try_begin_installation();
                 }
@@ -202,7 +203,7 @@ impl InstallerWindowState {
                     self.step = WizardStep::WelcomeAndLicense;
                 } else if btn_install.contains(x, y)
                     && self.has_enough_disk_space()
-                    && !self.install_dir_input.trim().is_empty()
+                    && self.is_install_dir_safe()
                 {
                     self.try_begin_installation();
                 }
@@ -235,12 +236,12 @@ impl InstallerWindowState {
                         self.opt_launch_now = !self.opt_launch_now;
                     }
                 } else if btn_open_folder.contains(x, y) {
-                    let dir = PathBuf::from(&self.install_dir_input);
+                    let dir = self.resolved_install_dir();
                     shell_open(&dir, None, None);
                 } else if btn_finish.contains(x, y) {
                     if self.opt_launch_now {
                         if let WizardMode::Installer { ref manifest, .. } = self.mode {
-                            let target_dir = PathBuf::from(&self.install_dir_input);
+                            let target_dir = self.resolved_install_dir();
                             let main_exe = target_dir.join(&manifest.config.main_exe);
                             if main_exe.exists() {
                                 shell_open(&main_exe, None, Some(&target_dir));

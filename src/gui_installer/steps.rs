@@ -353,7 +353,7 @@ impl InstallerWindowState {
             Some(VectorIcon::Rocket),
             ButtonVariant::Filled,
             btn_quick.contains(mx, my),
-            self.license_accepted && self.has_enough_disk_space(),
+            self.license_accepted && self.has_enough_disk_space() && self.is_install_dir_safe(),
             &pal,
             &self.ripples,
         );
@@ -550,6 +550,19 @@ impl InstallerWindowState {
             &self.ripples,
         );
 
+        let dir_safe = self.is_install_dir_safe();
+        if !dir_safe {
+            self.renderer.draw_text(
+                "安装目录不能为系统/盘符根目录，请指定专用应用文件夹",
+                &self.renderer.font_caption,
+                RectF::new(x0 + 132.0, btn_y, (card.w - 354.0).max(80.0), 38.0),
+                pal.error,
+                1,
+                1,
+                false,
+            );
+        }
+
         let start_label = if self.existing_install.is_some() {
             "开始更新"
         } else {
@@ -562,7 +575,7 @@ impl InstallerWindowState {
             Some(VectorIcon::Rocket),
             ButtonVariant::Filled,
             btn_install.contains(mx, my),
-            self.has_enough_disk_space() && !self.install_dir_input.trim().is_empty(),
+            self.has_enough_disk_space() && dir_safe,
             &pal,
             &self.ripples,
         );

@@ -441,6 +441,7 @@ fn test_tileproperties_exact_user_path_cleaned() {
 #[test]
 fn test_safe_application_folder_guards() {
     assert!(!is_safe_application_folder(Path::new("C:\\")));
+    assert!(!is_safe_application_folder(Path::new("D:\\")));
     assert!(!is_safe_application_folder(Path::new("C:\\Windows")));
     assert!(!is_safe_application_folder(Path::new("D:\\Windows")));
     assert!(!is_safe_application_folder(Path::new(
@@ -454,8 +455,11 @@ fn test_safe_application_folder_guards() {
     assert!(!is_safe_application_folder(Path::new(
         "C:\\Program Files (x86)"
     )));
+    assert!(!is_safe_application_folder(Path::new("C:\\ProgramData")));
     assert!(!is_safe_application_folder(Path::new("C:\\Users")));
     assert!(!is_safe_application_folder(Path::new("C:\\Games")));
+    assert!(!is_safe_application_folder(Path::new("D:\\Tools")));
+    assert!(!is_safe_application_folder(Path::new("C:\\Temp")));
     assert!(!is_safe_application_folder(Path::new(
         r"C:\Users\admin\..\Windows"
     )));
@@ -480,6 +484,17 @@ fn test_safe_application_folder_guards() {
         r"C:\Program Files\Nyan Studio App"
     )));
     assert!(is_safe_application_folder(Path::new(r"D:\Tools\MyApp")));
+    // Dedicated single-level app folders (such as picking `D:\` in Browse dialog) must be allowed
+    assert!(is_safe_application_folder(Path::new(r"D:\Nyan Studio App")));
+    assert!(is_safe_application_folder(Path::new(r"C:\MyApp")));
+    assert!(is_safe_application_folder(Path::new(r"C:\Games\MyGame")));
+
+    let cmd_single_level = uninstall::build_self_delete_cmd_args(
+        Path::new(r"D:\Nyan Studio App\unins000.exe"),
+        Path::new(r"D:\Nyan Studio App"),
+    )
+    .expect("single-level app folder should build self-delete cmd");
+    assert!(cmd_single_level.ends_with(r#")) & rmdir "D:\Nyan Studio App" 2>nul"#));
 }
 
 #[test]

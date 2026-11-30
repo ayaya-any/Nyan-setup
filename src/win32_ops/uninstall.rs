@@ -283,8 +283,40 @@ fn normalize_windows_path(path: &Path) -> Option<(String, Vec<String>)> {
     Some((full, segments))
 }
 
-/// Verify if `path` is a safe dedicated application folder (never a drive root, top-level OS/data
-/// folder, Windows system subtree, or well-known user profile root).
+/// Well-known Windows OS, hardware vendor, or shared top-level category folder names
+/// that must never be treated as a dedicated single-application folder at `<Drive>:\<Name>`.
+fn is_reserved_top_level_dir(seg_lower: &str) -> bool {
+    matches!(
+        seg_lower,
+        "windows"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "users"
+            | "documents and settings"
+            | "perflogs"
+            | "recovery"
+            | "system volume information"
+            | "$recycle.bin"
+            | "boot"
+            | "efi"
+            | "msocache"
+            | "temp"
+            | "tmp"
+            | "inetpub"
+            | "drivers"
+            | "intel"
+            | "amd"
+            | "nvidia"
+            | "games"
+            | "programs"
+            | "tools"
+    )
+}
+
+/// Verify if `path` is a safe dedicated application folder (never a drive root, Windows system
+/// subtree, reserved OS/shared top-level directory, or well-known user profile root).
+/// Dedicated single-level application folders such as `D:\MyApp` are allowed.
 pub fn is_safe_application_folder(path: &Path) -> bool {
     // Reject any path containing `..` parent traversal segments outright.
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -295,15 +327,20 @@ pub fn is_safe_application_folder(path: &Path) -> bool {
         return false;
     };
 
-    // Require at least two path levels below a drive root (e.g. `D:\Tools\MyApp` or
-    // `C:\Program Files\MyApp`). This blocks every drive root (`X:\`) and every top-level
-    // directory (`C:\Windows`, `D:\Windows`, `D:\Program Files`, `C:\Users`, `C:\Games`).
-    if segments.len() < 2 {
+    // Never allow a drive root (`C:\`, `D:\`, ...).
+    if segments.is_empty() {
         return false;
     }
 
     // Never allow any path inside a `Windows` root tree (e.g. `C:\Windows\System32`, `D:\Windows\...`).
     if segments.first().map(|s| s.as_str()) == Some("windows") {
+        return false;
+    }
+
+    // Block reserved OS / system / shared category top-level directories on any drive
+    // (e.g. `D:\Program Files`, `C:\Users`, `C:\Games`, `D:\Tools`), while allowing
+    // dedicated single-level app folders such as `D:\Nyan Studio App` or `C:\MyApp`.
+    if segments.len() == 1 && is_reserved_top_level_dir(&segments[0]) {
         return false;
     }
 
@@ -315,6 +352,8 @@ pub fn is_safe_application_folder(path: &Path) -> bool {
         "PROGRAMFILES(X86)",
         "PROGRAMDATA",
         "PUBLIC",
+        "TEMP",
+        "TMP",
     ] {
         if let Ok(val) = std::env::var(env_var) {
             if let Some((env_norm, _)) = normalize_windows_path(Path::new(&val)) {
@@ -342,6 +381,7 @@ pub fn is_safe_application_folder(path: &Path) -> bool {
                 format!("{}\\pictures", up_norm),
                 format!("{}\\music", up_norm),
                 format!("{}\\videos", up_norm),
+                format!("{}\\onedrive", up_norm),
                 format!("{}\\appdata", up_norm),
                 format!("{}\\appdata\\local", up_norm),
                 format!("{}\\appdata\\locallow", up_norm),
