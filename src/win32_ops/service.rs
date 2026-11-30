@@ -34,6 +34,9 @@ pub const SERVICE_CONTINUE_PENDING: u32 = 0x0000_0005;
 pub const SERVICE_PAUSE_PENDING: u32 = 0x0000_0006;
 pub const SERVICE_PAUSED: u32 = 0x0000_0007;
 
+const SERVICE_WIN32_OWN_PROCESS: u32 = 0x0000_0010;
+const SERVICE_WIN32_SHARE_PROCESS: u32 = 0x0000_0020;
+
 const ERROR_ACCESS_DENIED_CODE: u32 = 5;
 const ERROR_SERVICE_DOES_NOT_EXIST_CODE: u32 = 1060;
 const ERROR_SERVICE_NOT_ACTIVE_CODE: u32 = 1062;
@@ -198,6 +201,28 @@ fn is_known_service_wrapper_exe(exe_path_lower: &str) -> bool {
     )
 }
 
+/// Only dedicated own-process services (`SERVICE_WIN32_OWN_PROCESS`, without `SERVICE_WIN32_SHARE_PROCESS`)
+/// are eligible for timeout `TerminateProcess` fallback so shared hosts like `svchost.exe` are never killed.
+pub(crate) fn is_killable_own_process_service(service_type: u32) -> bool {
+    (service_type & SERVICE_WIN32_OWN_PROCESS) != 0
+        && (service_type & SERVICE_WIN32_SHARE_PROCESS) == 0
+}
+
+/// Check if a service's `Parameters\AppParameters` value references a path inside `install_dir`.
+pub(crate) fn service_parameters_match_install_dir(raw_params: &str, dir_norm: &str) -> bool {
+    if raw_params.trim().is_empty() || dir_norm.is_empty() {
+        return false;
+    }
+    let expanded = expand_env_strings(raw_params.trim());
+    let norm = expanded
+        .replace('/', "\\")
+        .trim()
+        .trim_start_matches("\\??\\")
+        .trim_start_matches("\\\\?\\")
+        .to_lowercase();
+    super::registry_clean::contains_path_with_boundary(&norm, dir_norm)
+}
+
 /// Check if a service's `ImagePath` (or wrapper parameter path) points inside `install_dir`.
 pub(crate) fn image_path_matches_install_dir(
     raw_image_path: &str,
@@ -214,7 +239,7 @@ pub(crate) fn image_path_matches_install_dir(
         .trim()
         .trim_start_matches("\\??\\")
         .trim_start_matches("\\\\?\\")
-        .to_ascii_lowercase();
+        .to_lowercase();
 
     if norm.is_empty() {
         return false;
@@ -279,7 +304,7 @@ pub(crate) fn scan_services_in_registry_key(
         .to_string_lossy()
         .replace('/', "\\")
         .trim_end_matches('\\')
-        .to_ascii_lowercase();
+        .to_lowercase();
     if dir_norm.is_empty() {
         return matched_services;
     }
@@ -344,12 +369,19 @@ pub(crate) fn scan_services_in_registry_key(
                     }
                     .is_ok()
                     {
-                        for val_key in ["Application", "AppDirectory", "AppParameters"] {
+                        for val_key in ["Application", "AppDirectory"] {
                             if let Some(val_str) = read_reg_string(h_param, val_key) {
                                 if image_path_matches_install_dir(&val_str, &dir_norm, &dir_prefix)
                                 {
                                     matched = true;
                                     break;
+                                }
+                            }
+                        }
+                        if !matched {
+                            if let Some(val_str) = read_reg_string(h_param, "AppParameters") {
+                                if service_parameters_match_install_dir(&val_str, &dir_norm) {
+                                    matched = true;
                                 }
                             }
                         }
@@ -544,6 +576,7 @@ pub fn stop_service_in_process(service_name: &str, timeout_ms: u32) -> Result<bo
         }
 
         let initial_pid = status.dw_process_id;
+        let mut last_service_type = status.dw_service_type;
         let mut ctrl_status = ServiceStatusProcess::default();
         if ControlService(h_svc, SERVICE_CONTROL_STOP, &mut ctrl_status) == 0 {
             let err = GetLastError().0;
@@ -580,6 +613,9 @@ pub fn stop_service_in_process(service_name: &str, timeout_ms: u32) -> Result<bo
             if cur.dw_process_id != 0 {
                 last_pid = cur.dw_process_id;
             }
+            if cur.dw_service_type != 0 {
+                last_service_type = cur.dw_service_type;
+            }
             if cur.dw_current_state == SERVICE_STOPPED {
                 stopped = true;
                 break;
@@ -587,8 +623,9 @@ pub fn stop_service_in_process(service_name: &str, timeout_ms: u32) -> Result<bo
             std::thread::sleep(Duration::from_millis(120));
         }
 
-        if !stopped && last_pid != 0 {
-            // Fallback: if the service process hung during shutdown, terminate its process so file locks release
+        if !stopped && last_pid != 0 && is_killable_own_process_service(last_service_type) {
+            // Fallback: if an own-process service hung during shutdown, terminate its process so
+            // file locks release. Never force-kill shared-process hosts (`svchost.exe`).
             force_kill_pid(last_pid);
         }
 
@@ -672,7 +709,7 @@ pub fn start_service_in_process(service_name: &str, timeout_ms: u32) -> Result<(
 }
 
 /// Stop and delete a Windows service in-process via SCM (`ControlService(STOP)` -> wait -> `DeleteService`),
-/// and clean its registry key under `HKLM\SYSTEM\CurrentControlSet\Services\<service_name>` if lingering.
+/// delegating final registry key removal to SCM once all handles close.
 pub fn delete_service_in_process(service_name: &str, timeout_ms: u32) -> Result<(), u32> {
     let _ = stop_service_in_process(service_name, timeout_ms);
 

@@ -52,11 +52,8 @@ pub fn run_dump_ui_snapshots(current_exe: &Path, args: &[String]) {
             total_compressed_bytes: 210_000,
             dict_size: 8 << 20,
         };
-        let mut inst = InstallerWindowState::new_installer(
-            renderer,
-            current_exe.to_path_buf(),
-            manifest,
-        );
+        let mut inst =
+            InstallerWindowState::new_installer(renderer, current_exe.to_path_buf(), manifest);
         for (step, name) in [
             (WizardStep::WelcomeAndLicense, "installer_step1_welcome.bmp"),
             (WizardStep::CustomOptions, "installer_step2_options.bmp"),
@@ -68,7 +65,8 @@ pub fn run_dump_ui_snapshots(current_exe: &Path, args: &[String]) {
                 inst.progress = 0.68;
                 inst.status_text = "正在释放文件 (3/4): assets\\resources.pak".to_string();
                 inst.logs = vec![
-                    "[目标路径] C:\\Users\\admin\\AppData\\Local\\Programs\\Nyan Studio App".to_string(),
+                    "[目标路径] C:\\Users\\admin\\AppData\\Local\\Programs\\Nyan Studio App"
+                        .to_string(),
                     "  [CRC32 OK] 释放: NyanApp.exe".to_string(),
                     "  [CRC32 OK] 释放: README.txt".to_string(),
                     "  [CRC32 OK] 释放: assets\\resources.pak".to_string(),
@@ -91,17 +89,23 @@ pub fn run_dump_ui_snapshots(current_exe: &Path, args: &[String]) {
             format!("[错误] {}", err_msg),
         ];
         inst.draw();
-        let _ = inst.renderer.save_bmp(&out_dir.join("installer_step3_error_longtext.bmp"));
+        let _ = inst
+            .renderer
+            .save_bmp(&out_dir.join("installer_step3_error_longtext.bmp"));
 
         // Dump update mode welcome
         inst.step = WizardStep::WelcomeAndLicense;
         inst.existing_install = Some(ExistingInstallInfo {
             installed_version: "0.9.5".to_string(),
-            install_location: PathBuf::from("C:\\Users\\admin\\AppData\\Local\\Programs\\Nyan Studio App"),
+            install_location: PathBuf::from(
+                "C:\\Users\\admin\\AppData\\Local\\Programs\\Nyan Studio App",
+            ),
         });
         inst.running_processes = vec![(1234, "NyanApp.exe".to_string())];
         inst.draw();
-        let _ = inst.renderer.save_bmp(&out_dir.join("installer_step1_update_mode.bmp"));
+        let _ = inst
+            .renderer
+            .save_bmp(&out_dir.join("installer_step1_update_mode.bmp"));
     }
 }
 
@@ -260,11 +264,7 @@ pub fn run_cli_pack(current_exe: &Path, args: &[String]) {
         let mut parsed_cfg: PackageConfig = match serde_json::from_value(val) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!(
-                    "[ERROR] 配置文件字段格式错误 {}: {}",
-                    cfg_path.display(),
-                    e
-                );
+                eprintln!("[ERROR] 配置文件字段格式错误 {}: {}", cfg_path.display(), e);
                 std::process::exit(1);
             }
         };
@@ -306,7 +306,9 @@ pub fn run_cli_pack(current_exe: &Path, args: &[String]) {
         } else if let Some(s) = json_source_dir {
             resolve_from_cfg(&s)
         } else {
-            eprintln!("[ERROR] 配置文件缺少 `source_dir` 字段，且未通过 `--source <dir>` 指定源目录");
+            eprintln!(
+                "[ERROR] 配置文件缺少 `source_dir` 字段，且未通过 `--source <dir>` 指定源目录"
+            );
             std::process::exit(1);
         };
 
@@ -324,7 +326,9 @@ pub fn run_cli_pack(current_exe: &Path, args: &[String]) {
         } else if let Some(ref ico_str) = parsed_cfg.installer_icon.clone() {
             if !ico_str.trim().is_empty() {
                 let resolved_ico = resolve_from_cfg(ico_str.trim());
-                parsed_cfg.installer_icon = Some(resolved_ico.to_string_lossy().to_string());
+                if resolved_ico.is_file() {
+                    parsed_cfg.installer_icon = Some(resolved_ico.to_string_lossy().to_string());
+                }
             }
         }
 

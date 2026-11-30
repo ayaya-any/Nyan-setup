@@ -138,9 +138,21 @@ impl StudioWindowState {
 
         let tabs = [
             (StudioTab::Metadata, VectorIcon::Info, "1. 应用元数据"),
-            (StudioTab::FilesAndPaths, VectorIcon::Folder, "2. 目录与路径"),
-            (StudioTab::OptionsAndLicense, VectorIcon::Shield, "3. 选项与协议"),
-            (StudioTab::Prerequisites, VectorIcon::Sparkles, "4. 环境检测"),
+            (
+                StudioTab::FilesAndPaths,
+                VectorIcon::Folder,
+                "2. 目录与路径",
+            ),
+            (
+                StudioTab::OptionsAndLicense,
+                VectorIcon::Shield,
+                "3. 选项与协议",
+            ),
+            (
+                StudioTab::Prerequisites,
+                VectorIcon::Sparkles,
+                "4. 环境检测",
+            ),
             (StudioTab::BuildAndTest, VectorIcon::Rocket, "5. 构建与测试"),
         ];
 
@@ -170,12 +182,14 @@ impl StudioWindowState {
             } else {
                 &self.renderer.font_body
             };
-            self.renderer.draw_text(title, font, t_rect, fg, 0, 1, false);
+            self.renderer
+                .draw_text(title, font, t_rect, fg, 0, 1, false);
         }
 
         // Summary box inside left rail
         let stat_card = RectF::new(22.0, 316.0, 186.0, 238.0);
-        self.renderer.fill_rounded_rect(stat_card, 12.0, pal.surface);
+        self.renderer
+            .fill_rounded_rect(stat_card, 12.0, pal.surface);
         self.renderer
             .draw_rounded_rect(stat_card, 12.0, 1.0, pal.outline_subtle);
 
@@ -188,14 +202,8 @@ impl StudioWindowState {
             1,
             false,
         );
-        self.renderer.draw_line(
-            32.0,
-            348.0,
-            198.0,
-            348.0,
-            1.0,
-            pal.outline_subtle,
-        );
+        self.renderer
+            .draw_line(32.0, 348.0, 198.0, 348.0, 1.0, pal.outline_subtle);
 
         self.renderer.draw_text(
             &format!("{} 个文件", self.scanned_files.len()),
@@ -592,7 +600,12 @@ impl StudioWindowState {
                 format_bytes(self.scanned_total_bytes)
             ),
             &self.renderer.font_caption,
-            RectF::new(list_box.x + 14.0, list_box.y + 5.0, list_box.w - 140.0, 20.0),
+            RectF::new(
+                list_box.x + 14.0,
+                list_box.y + 5.0,
+                list_box.w - 140.0,
+                20.0,
+            ),
             pal.text_primary,
             0,
             1,
@@ -782,7 +795,9 @@ impl StudioWindowState {
             &self.ripples,
         );
         let pol_hint = match self.config.process_conflict_policy {
-            ProcessConflictPolicy::AutoKill => "更新时自动停止关联系统服务与运行进程，覆盖后恢复启动服务",
+            ProcessConflictPolicy::AutoKill => {
+                "更新时自动停止关联系统服务与运行进程，覆盖后恢复启动服务"
+            }
             ProcessConflictPolicy::PromptUser => {
                 "检测到占用时弹窗列出运行进程与服务，提供“重试”与“结束并重试”"
             }
@@ -808,7 +823,11 @@ impl StudioWindowState {
             false,
         );
 
-        let levels = [(1u32, "快速 (Lv.1)"), (6u32, "标准 (Lv.6)"), (9u32, "极限 (Lv.9)")];
+        let levels = [
+            (1u32, "快速 (Lv.1)"),
+            (6u32, "标准 (Lv.6)"),
+            (9u32, "极限 (Lv.9)"),
+        ];
         let seg_w = (left_w - 16.0) / 3.0;
         for (i, (lv, label)) in levels.iter().enumerate() {
             let sr = RectF::new(x0 + (i as f32) * (seg_w + 8.0), card.y + 370.0, seg_w, 34.0);
@@ -1014,13 +1033,13 @@ impl StudioWindowState {
         let wrap_w_key = wrap_w.round() as i32;
         {
             let mut cache = self.wrapped_build_logs_cache.borrow_mut();
-            if cache.0 != self.build_logs.len() || cache.1 != wrap_w_key {
+            if cache.0 != self.build_logs_rev || cache.1 != wrap_w_key {
                 cache.2 = self.renderer.wrap_log_lines(
                     &self.build_logs,
                     &self.renderer.font_mono,
                     wrap_w,
                 );
-                cache.0 = self.build_logs.len();
+                cache.0 = self.build_logs_rev;
                 cache.1 = wrap_w_key;
             }
         }

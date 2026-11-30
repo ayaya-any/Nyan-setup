@@ -141,7 +141,11 @@ impl StudioWindowState {
             let sub_tag = format!(
                 "{} · {}",
                 rule.condition.short_tag(),
-                if local_ok { "本机已满足" } else { "本机未满足" }
+                if local_ok {
+                    "本机已满足"
+                } else {
+                    "本机未满足"
+                }
             );
             self.renderer.draw_text(
                 &sub_tag,
@@ -832,12 +836,7 @@ impl StudioWindowState {
         true
     }
 
-    pub(crate) fn handle_prereq_tab_click(
-        &mut self,
-        x: f32,
-        y: f32,
-        prev_focus: FocusedField,
-    ) {
+    pub(crate) fn handle_prereq_tab_click(&mut self, x: f32, y: f32, prev_focus: FocusedField) {
         let card = self.content_card_rect();
         let x0 = card.x + 28.0;
         let w_full = card.w - 56.0;
@@ -914,9 +913,12 @@ impl StudioWindowState {
             {
                 self.selected_prereq_idx = self.config.prerequisites.len() - 1;
             }
-            self.prereq_scroll_offset = self
-                .prereq_scroll_offset
-                .min(self.config.prerequisites.len().saturating_sub(max_rules_vis));
+            self.prereq_scroll_offset = self.prereq_scroll_offset.min(
+                self.config
+                    .prerequisites
+                    .len()
+                    .saturating_sub(max_rules_vis),
+            );
             self.refresh_prereq_statuses();
             return;
         }
@@ -933,7 +935,12 @@ impl StudioWindowState {
         let ex = right_x + 16.0;
         let ew = right_w - 32.0;
 
-        if self.config.prerequisites.get(self.selected_prereq_idx).is_none() {
+        if self
+            .config
+            .prerequisites
+            .get(self.selected_prereq_idx)
+            .is_none()
+        {
             return;
         }
 
@@ -1016,10 +1023,8 @@ impl StudioWindowState {
                             "可执行安装程序 (*.exe)",
                             "*.exe",
                         ) {
-                            if let Some(rule) = self
-                                .config
-                                .prerequisites
-                                .get_mut(self.selected_prereq_idx)
+                            if let Some(rule) =
+                                self.config.prerequisites.get_mut(self.selected_prereq_idx)
                             {
                                 if let PrereqAction::RunBundledExe { source_file, .. } =
                                     &mut rule.action

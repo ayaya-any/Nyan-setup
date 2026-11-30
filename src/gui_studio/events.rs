@@ -108,7 +108,7 @@ impl StudioWindowState {
                 self.source_dir = demo_dir.to_string_lossy().to_string();
                 self.config.main_exe = main_exe;
                 self.rescan_source_dir();
-                self.build_logs.push(format!(
+                self.push_build_log(format!(
                     "[演示项目] 已重置演示源目录: {}",
                     demo_dir.display()
                 ));
@@ -185,8 +185,7 @@ impl StudioWindowState {
                 let r_src = RectF::new(x0, card.y + 112.0, w_full - 138.0, 38.0);
                 let btn_src = RectF::new(x0 + w_full - 126.0, card.y + 112.0, 126.0, 38.0);
                 let r_inst = RectF::new(x0, card.y + 180.0, w_full - 246.0, 38.0);
-                let btn_localappdata =
-                    RectF::new(x0 + w_full - 234.0, card.y + 180.0, 112.0, 38.0);
+                let btn_localappdata = RectF::new(x0 + w_full - 234.0, card.y + 180.0, 112.0, 38.0);
                 let btn_progfiles = RectF::new(x0 + w_full - 114.0, card.y + 180.0, 114.0, 38.0);
                 let r_out = RectF::new(x0, card.y + 248.0, w_full - 138.0, 38.0);
                 let btn_out = RectF::new(x0 + w_full - 126.0, card.y + 248.0, 126.0, 38.0);
@@ -361,7 +360,9 @@ impl StudioWindowState {
             self.schedule_source_rescan();
         } else if matches!(
             field,
-            FocusedField::PrereqTarget | FocusedField::PrereqValueName | FocusedField::PrereqExpected
+            FocusedField::PrereqTarget
+                | FocusedField::PrereqValueName
+                | FocusedField::PrereqExpected
         ) {
             self.refresh_prereq_statuses();
         }
@@ -553,8 +554,8 @@ impl StudioWindowState {
     pub fn on_mouse_wheel(&mut self, delta: i16) {
         if self.active_tab == StudioTab::FilesAndPaths {
             if delta < 0 {
-                self.file_scroll_offset = (self.file_scroll_offset + 2)
-                    .min(self.scanned_files.len().saturating_sub(1));
+                self.file_scroll_offset =
+                    (self.file_scroll_offset + 2).min(self.scanned_files.len().saturating_sub(1));
             } else {
                 self.file_scroll_offset = self.file_scroll_offset.saturating_sub(2);
             }

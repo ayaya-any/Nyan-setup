@@ -56,11 +56,7 @@ impl InstallerWindowState {
                         manifest.config.app_name, manifest.config.app_version
                     )
                 };
-                let badge = if is_update {
-                    "覆盖更新模式"
-                } else {
-                    ""
-                };
+                let badge = if is_update { "覆盖更新模式" } else { "" };
                 self.renderer.draw_window_header(
                     w,
                     &title,
@@ -137,11 +133,7 @@ impl InstallerWindowState {
             if i + 1 < steps.len() {
                 let line_x1 = px + pill_w + 6.0;
                 let line_x2 = px + pill_w + gap - 6.0;
-                let line_col = if i < cur {
-                    pal.success
-                } else {
-                    pal.outline
-                };
+                let line_col = if i < cur { pal.success } else { pal.outline };
                 self.renderer
                     .draw_line(line_x1, cy, line_x2, cy, 2.0, line_col);
             }
@@ -152,11 +144,13 @@ impl InstallerWindowState {
                 self.renderer
                     .draw_rounded_rect(pill_rect, 16.0, 1.2, pal.primary);
             } else if i < cur {
-                self.renderer.fill_rounded_rect(pill_rect, 16.0, pal.surface);
+                self.renderer
+                    .fill_rounded_rect(pill_rect, 16.0, pal.surface);
                 self.renderer
                     .draw_rounded_rect(pill_rect, 16.0, 1.0, pal.success);
             } else {
-                self.renderer.fill_rounded_rect(pill_rect, 16.0, pal.surface);
+                self.renderer
+                    .fill_rounded_rect(pill_rect, 16.0, pal.surface);
                 self.renderer
                     .draw_rounded_rect(pill_rect, 16.0, 1.0, pal.outline_subtle);
             }
@@ -476,8 +470,12 @@ impl InstallerWindowState {
             } else {
                 0.2
             };
-            let bar_rect =
-                RectF::new(disk_card.x + 50.0, disk_card.y + 36.0, disk_card.w - 66.0, 8.0);
+            let bar_rect = RectF::new(
+                disk_card.x + 50.0,
+                disk_card.y + 36.0,
+                disk_card.w - 66.0,
+                8.0,
+            );
             self.renderer.draw_progress_bar(bar_rect, used_ratio, &pal);
         } else {
             self.renderer.draw_text(
@@ -486,7 +484,12 @@ impl InstallerWindowState {
                     format_bytes(req_bytes)
                 ),
                 &self.renderer.font_body,
-                RectF::new(disk_card.x + 50.0, disk_card.y + 18.0, disk_card.w - 66.0, 24.0),
+                RectF::new(
+                    disk_card.x + 50.0,
+                    disk_card.y + 18.0,
+                    disk_card.w - 66.0,
+                    24.0,
+                ),
                 pal.warning,
                 0,
                 1,
@@ -641,9 +644,17 @@ impl InstallerWindowState {
         self.renderer
             .fill_rounded_rect(header_bar, 10.0, rgba(0xF59E0B, 0.10));
         self.renderer.draw_text(
-            &format!("正在运行的占用进程 (共 {} 个实例)", self.running_processes.len()),
+            &format!(
+                "正在运行的占用进程 (共 {} 个实例)",
+                self.running_processes.len()
+            ),
             &self.renderer.font_caption,
-            RectF::new(list_box.x + 14.0, list_box.y + 4.0, list_box.w - 130.0, 20.0),
+            RectF::new(
+                list_box.x + 14.0,
+                list_box.y + 4.0,
+                list_box.w - 130.0,
+                20.0,
+            ),
             pal.text_primary,
             0,
             1,

@@ -9,7 +9,7 @@
 ## 特性
 
 - **零外部依赖**：基于 Rust 与 Win32 原生 API 开发，采用静态 CRT 链接（`+crt-static`），无需安装 Visual C++ 运行库或 .NET 环境。
-- **现代化图形界面**：基于 Direct2D 与 DirectWrite 硬件加速渲染，支持 Fluent 风格设计与暗色主题。
+- **现代化图形界面**：基于 Direct2D 与 DirectWrite 矢量渲染，支持 Fluent 风格设计与暗色主题。
 - **高压缩率归档**：内置 x86 BCJ 指令预处理与固实 Solid LZMA2 字典压缩，有效缩减安装包体积。
 - **单执行文件架构**：安装包采用自解压 Stub + 固实压缩流 + 尾部清单架构，单个可执行文件即可独立运行。
 - **原创图标与 PE 资源动态注入**：内置原创 Q 版二次元赛璐璐透明异形图标（`resources/app.ico`，含 16–256px 共 7 帧及 `resources/icons/app-{16..1024}.png` 全尺寸母版），界面标题栏、向导卡片与可执行文件共用同一 PE 图标资源；支持打包时指定自定义 `.ico` 图标，通过 Windows UpdateResource API 自动重构替换安装包与卸载程序的 PE 图标资源。
@@ -19,13 +19,13 @@
   - **Windows 服务全生命周期管理**：自动扫描 `HKLM\SYSTEM\CurrentControlSet\Services` 中 `ImagePath`（及 NSSM `Parameters\Application`）指向安装目录的系统服务，并支持在配置中显式声明 `services`；覆盖更新时自动停止运行中的服务、覆写文件后恢复启动（当前账户属于管理员组时，停止与恢复在同一个提权进程内完成，只请求一次 UAC）；卸载时自动停止服务并调用 `DeleteService` 彻底注销，非管理员运行时支持按需请求 UAC 提权。
 - **深度卸载清理**：
   - 自动停止并删除关联系统服务，安全终止安装目录内运行的目标进程；
-  - 递归清理文件与空子目录，结合安全目录校验机制自销毁安装根目录；
+  - 递归清理已追踪的安装文件与空子目录，结合安全目录校验机制仅在目录为空时移除安装根目录（保留用户自建数据）；
   - 彻底清理系统注册表残留，覆盖应用卸载项、App Paths、开始菜单磁贴属性树（TileProperties）、音量合成器缓存（Audio PolicyConfig）、MuiCache、自启动与启动任务管理项等。
 
 ## 运行环境与依赖要求
 
 - 操作系统：Windows 10 / Windows 11（x86_64）
-- 构建工具：Rust 1.75+（需 MSVC 工具链及 Windows SDK）
+- 构建工具：Rust 1.88+（需 MSVC 工具链及 Windows SDK）
 
 ## 编译与构建
 

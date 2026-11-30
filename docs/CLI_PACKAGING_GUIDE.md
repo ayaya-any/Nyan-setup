@@ -16,7 +16,9 @@
 | `nyan-setup.exe pack <package.json>` | `--config` 的简写形式，直接传入 `.json` 配置文件路径即可打包 |
 | `nyan-setup.exe pack <源目录> <输出.exe> [应用名] [版本] [主程序] [--icon <图标.ico>]` | 无需配置文件的快速命令行打包模式 |
 | `nyan-setup.exe build-demo [输出.exe]` | 自动生成演示应用目录并构建示例安装包 |
+| `nyan-setup.exe --help` / `-h`、`--version` / `-V` | 查看命令行帮助或当前工具版本信息 |
 | `<生成的安装包.exe> --extract-to <目标目录>` | 对已生成的安装包执行命令行静默解压并校验全量文件 `CRC32`（适用于 CI/CD 自动化验证） |
+| `unins000.exe --uninstall <安装目录> --quiet`（或 `/S`） | 静默卸载已安装的应用程序并清理关联服务、快捷方式与注册表残留 |
 
 ---
 
@@ -133,7 +135,7 @@ my-project/
 | `app_version` | `string` | 否 | `"1.0.0"` | 应用版本号（如 `"1.2.0"`）。 |
 | `publisher` | `string` | 否 | `"Nyan Softworks Inc."` | 发布者/公司名称（写入系统“应用和功能”卸载信息）。 |
 | `main_exe` | `string` | 否 | `"NyanApp.exe"` | 主程序相对于 `source_dir` 的路径（如 `"MyApp.exe"` 或 `"bin\\MyApp.exe"`），用于创建快捷方式、提取应用图标及安装完成后立即启动。 |
-| `default_install_dir` | `string` | 否 | `"%LOCALAPPDATA%\\Programs\\<app_name>"` | 默认安装路径。支持环境变量展开：`%LOCALAPPDATA%`、`%APPDATA%`、`%PROGRAMFILES%`、`%PROGRAMFILES(X86)%`、`%USERPROFILE%`、`%TEMP%`。 |
+| `default_install_dir` | `string` | 否 | `"%LOCALAPPDATA%\\Programs\\<app_name>"` | 默认安装路径。通过 Win32 `ExpandEnvironmentStringsW` 支持任意 Windows 环境变量展开（如 `%LOCALAPPDATA%`、`%APPDATA%`、`%PROGRAMFILES%`、`%PROGRAMFILES(X86)%`、`%USERPROFILE%`、`%PROGRAMDATA%`、`%TEMP%` 等）。 |
 | `installer_icon` | `string \| null` | 否 | `null` | 自定义 `.ico` 图标文件路径（支持 32bpp DIB / PNG 帧格式）。留空 `null` 时使用内置原创 Q 版二次元赛璐璐多分辨率图标（`resources/app.ico`，16–256px 共 7 帧）；指定后将在打包时直接替换安装包 `.exe` 与卸载器 `unins000.exe` 的 PE 原生图标资源（`RT_GROUP_ICON` / `RT_ICON`），并同步生效于 Direct2D 标题栏与向导品牌卡片。 |
 | `compression_level` | `number` | 否 | `6` | 固实 LZMA2 压缩等级，取值范围 `1` ~ `9`（数值越大压缩率越高、字典越大，推荐 `6` ~ `9`）。 |
 | `create_desktop_shortcut` | `boolean` | 否 | `true` | 安装向导中“在桌面创建快捷方式”选项的默认勾选状态。 |
@@ -200,7 +202,7 @@ my-project/
 
 | 字段 | 可选值 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `path` | `string` | — | 目标文件路径。支持 `%SystemRoot%`、`%WINDIR%`、`%PROGRAMFILES%`、`%PROGRAMFILES(X86)%`、`%LOCALAPPDATA%`、`%APPDATA%`、`%TEMP%` 以及代表当前目标安装目录的 `%INSTALL_DIR%` |
+| `path` | `string` | — | 目标文件路径。支持所有 Windows `%VAR%` 系统/用户环境变量展开（如 `%SystemRoot%`、`%PROGRAMFILES%`、`%LOCALAPPDATA%` 等）以及代表当前目标安装目录的 `%INSTALL_DIR%` |
 | `operator` | `"exists"` / `"not_exists"` / `"greater_or_equal"` / `"equals"` | `"exists"` | 检测方式：`"exists"` 仅判断文件是否存在；`"greater_or_equal"` 与 `"equals"` 会读取文件 PE 资源中的 `VS_FIXEDFILEINFO` 版本号进行对比 |
 | `expected_version` | `string` | `""` | 期望的 PE 文件版本号（如 `"14.38.0.0"`，仅检测存在时可留空） |
 
@@ -262,7 +264,7 @@ my-project/
 
 ## 五、Windows 系统服务自动管理与配置说明
 
-当应用程序包含 Windows 后台系统服务（無論是在安装阶段通过 `prerequisites` 的 `run_command` 注册，还是应用程序运行后自行向系统注册）时，Nyan Setup 采用**“零配置自动识别 + 可选显式声明 + 按需 UAC 提权”**机制：
+当应用程序包含 Windows 后台系统服务（无论是在安装阶段通过 `prerequisites` 的 `run_command` 注册，还是应用程序运行后自行向系统注册）时，Nyan Setup 采用**“零配置自动识别 + 可选显式声明 + 按需 UAC 提权”**机制：
 
 ### 5.1 零配置自动识别机制（推荐）
 
@@ -289,8 +291,8 @@ my-project/
   3. **更新后**：自动调用 `StartServiceW` 将更新前正在运行的服务恢复启动。
 - **卸载清理（Uninstall）**：
   1. 自动汇总卸载清单（`unins000.dat`）记录的服务与实时扫描安装目录发现的服务；
-  2. 先停止服务并等待完全退出（`SERVICE_STOPPED`），再调用 Win32 `DeleteService` 将服务从 SCM 中彻底注销，并清理残留注册表项；
-  3. 最后执行常规进程清理与安装目录删除。
+  2. 先停止服务并等待完全退出（`SERVICE_STOPPED`），再调用 Win32 `DeleteService` 将服务从 SCM 中注销（由 SCM 在句柄关闭后安全清理对应服务注册表项）；
+  3. 最后执行常规进程清理、已追踪文件与空目录移除（保留未追踪用户数据）。
 - **按需静默 UAC 提权**：
   普通无服务应用全程无需 UAC 提权。覆盖更新启动时，如果检测到有关联服务正在运行且当前 Windows 账户属于管理员组，安装器会先通过 `runas` 重新启动自身并只请求一次 UAC；停止服务、覆写文件和恢复启动都在这个已提权进程内完成，不会再弹第二次。全新安装、没有运行中服务的更新，以及使用标准用户账户时不会做整体提权（标准用户仍按原方式按需请求管理员凭据）。卸载器在删除关联服务时仍按需请求一次 UAC，无需关闭或重启当前向导窗口。
 

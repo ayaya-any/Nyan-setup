@@ -18,11 +18,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, CREATESTRUCTW, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    IDC_ARROW, ICON_BIG, ICON_SMALL, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
     SW_SHOW, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU,
 };
 
 #[allow(clippy::manual_dangling_ptr)]
@@ -152,7 +152,10 @@ unsafe extern "system" fn studio_wnd_proc(
         let _ = GetClientRect(hwnd, &mut rc);
         let cw = (rc.right - rc.left).max(1) as f32;
         let ch = (rc.bottom - rc.top).max(1) as f32;
-        (x_px * (state.width_dip / cw), y_px * (state.height_dip / ch))
+        (
+            x_px * (state.width_dip / cw),
+            y_px * (state.height_dip / ch),
+        )
     };
 
     match msg {

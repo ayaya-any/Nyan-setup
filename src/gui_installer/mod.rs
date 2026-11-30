@@ -22,7 +22,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_USER};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer, WM_USER};
 
 pub(crate) const WM_APP_INSTALL_EVENT: u32 = WM_USER + 202;
 pub(crate) const TIMER_ANIM: usize = 1;
@@ -141,8 +141,7 @@ impl InstallerWindowState {
         manifest: PackageManifest,
     ) -> Self {
         let default_dir = expand_install_path(&manifest.config.default_install_dir);
-        let existing_install =
-            detect_existing_installation(&manifest.config.app_id, &default_dir);
+        let existing_install = detect_existing_installation(&manifest.config.app_id, &default_dir);
 
         let initial_dir = if let Some(ref ex) = existing_install {
             ex.install_location.clone()
@@ -288,7 +287,16 @@ impl InstallerWindowState {
         }
     }
 
+    pub fn cancel_pending_path_refresh(&self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_DEBOUNCE);
+            }
+        }
+    }
+
     pub fn refresh_disk_space(&mut self) {
+        self.cancel_pending_path_refresh();
         let p = PathBuf::from(self.install_dir_input.trim());
         self.disk_space = query_disk_space(&p);
         if let WizardMode::Installer { ref manifest, .. } = self.mode {
@@ -416,6 +424,7 @@ impl InstallerWindowState {
         if self.is_working {
             return;
         }
+        self.cancel_pending_path_refresh();
         let (installer_exe, footer, manifest) = match &self.mode {
             WizardMode::Installer {
                 installer_exe,
@@ -556,9 +565,10 @@ impl InstallerWindowState {
 
                         match write_uninstaller_files(&installer_exe, &target_dir, &receipt) {
                             Ok(unins_exe) => {
-                                let est_kb =
-                                    u32::try_from((manifest.total_uncompressed_bytes / 1024).max(64))
-                                        .unwrap_or(u32::MAX);
+                                let est_kb = u32::try_from(
+                                    (manifest.total_uncompressed_bytes / 1024).max(64),
+                                )
+                                .unwrap_or(u32::MAX);
                                 let entry = UninstallEntry {
                                     app_id: &manifest.config.app_id,
                                     app_name: &manifest.config.app_name,

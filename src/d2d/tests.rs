@@ -89,3 +89,26 @@ fn test_material_icons_svg_geometry_renders_all() {
         let _ = d2d.rt().EndDraw(None, None);
     }
 }
+
+#[test]
+fn test_studio_build_logs_cache_invalidates_on_same_length_rebuild() {
+    let d2d = D2DRenderer::new().expect("D2D Init");
+    let mut studio = crate::gui_studio::StudioWindowState::new(d2d);
+    studio.active_tab = crate::gui_studio::StudioTab::BuildAndTest;
+    assert_eq!(studio.build_logs.len(), 2);
+
+    // First draw populates cache for initial 2 log lines
+    studio.draw();
+    let initial_first = studio.wrapped_build_logs_cache.borrow().2[0].1.clone();
+    assert!(initial_first.contains("Nyan Setup Studio"));
+
+    // Clear and push 2 DIFFERENT log lines (same len == 2): revision counter must bust cache
+    studio.clear_build_logs();
+    studio.push_build_log("[开始构建] Rebuild #2".to_string());
+    studio.push_build_log("[配置] LZMA2 Lv.6".to_string());
+    assert_eq!(studio.build_logs.len(), 2);
+
+    studio.draw();
+    let updated_first = studio.wrapped_build_logs_cache.borrow().2[0].1.clone();
+    assert_eq!(updated_first, "[开始构建] Rebuild #2");
+}

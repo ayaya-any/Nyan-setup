@@ -1,8 +1,6 @@
 use super::{InstallerWindowState, WizardMode, WizardStep};
 use crate::d2d::{rgba, D2DRenderer, MaterialPalette, RectF, ThemeMode};
-use crate::win32_ops::{
-    get_clipboard_text, pick_folder_dialog, set_clipboard_text, shell_open,
-};
+use crate::win32_ops::{get_clipboard_text, pick_folder_dialog, set_clipboard_text, shell_open};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{

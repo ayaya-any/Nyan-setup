@@ -6,7 +6,7 @@ use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW,
     RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
-    KEY_WOW64_32KEY, KEY_WOW64_64KEY, KEY_WRITE,
+    KEY_WOW64_32KEY, KEY_WOW64_64KEY, KEY_WRITE, REG_SAM_FLAGS,
 };
 
 pub(crate) fn bytes_to_u16_vec(bytes: &[u8]) -> Vec<u16> {
@@ -25,22 +25,35 @@ pub(crate) fn decode_reg_utf16(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&u16s[..end])
 }
 
-/// Check if `haystack_lower` contains `path_lower` at a path boundary (so `c:\app` won't match `c:\appdata`).
+/// Check if `haystack_lower` contains `path_lower` at a path boundary (so `c:\app` won't match
+/// `c:\appdata`, `c:\app.bak`, or `"c:\app other\..."`).
 pub(crate) fn contains_path_with_boundary(haystack_lower: &str, path_lower: &str) -> bool {
     if path_lower.is_empty() {
         return false;
     }
     let bytes = haystack_lower.as_bytes();
+    let starts_with_sep = path_lower.starts_with('\\') || path_lower.starts_with('/');
     let mut start = 0usize;
     while let Some(rel) = haystack_lower[start..].find(path_lower) {
         let pos = start + rel;
         let end = pos + path_lower.len();
-        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
-        let after_ok = end == bytes.len()
-            || matches!(
-                bytes[end],
-                b'\\' | b'/' | b'"' | b'\'' | b' ' | b';' | b',' | b')' | b'%' | b'.' | b'\0'
-            );
+        let before_ok = pos == 0 || starts_with_sep || !bytes[pos - 1].is_ascii_alphanumeric();
+        let quoted_start = pos > 0 && matches!(bytes[pos - 1], b'"' | b'\'');
+        let after_ok = if end == bytes.len() {
+            true
+        } else {
+            match bytes[end] {
+                b'\\' | b'/' | b'"' | b'\'' | b';' | b',' | b')' | b'%' | b'|' | b'\0' => true,
+                b' ' if !quoted_start => {
+                    let rest = &bytes[end..];
+                    matches!(
+                        rest.iter().copied().find(|&b| b != b' ' && b != b'\t'),
+                        None | Some(b'-') | Some(b'/')
+                    )
+                }
+                _ => false,
+            }
+        };
         if before_ok && after_ok {
             return true;
         }
@@ -142,13 +155,28 @@ fn query_default_or_path_value(hkey: HKEY, val_name: Option<&str>) -> Option<Str
     None
 }
 
-fn key_references_install_dir(root: HKEY, key_path: &str, install_dir_norm: &str) -> bool {
+fn key_references_install_dir(
+    root: HKEY,
+    key_path: &str,
+    install_dir_norm: &str,
+    wow64_view: REG_SAM_FLAGS,
+) -> bool {
     if install_dir_norm.is_empty() {
         return false;
     }
     let key_w = to_wide(key_path);
     let mut hkey = HKEY::default();
-    if unsafe { RegOpenKeyExW(root, PCWSTR(key_w.as_ptr()), 0, KEY_READ, &mut hkey) }.is_err() {
+    if unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(key_w.as_ptr()),
+            0,
+            KEY_READ | wow64_view,
+            &mut hkey,
+        )
+    }
+    .is_err()
+    {
         return false;
     }
     let mut matched = false;
@@ -164,8 +192,16 @@ fn key_references_install_dir(root: HKEY, key_path: &str, install_dir_norm: &str
     if !matched {
         let cmd_sub_w = to_wide("shell\\open\\command");
         let mut h_cmd = HKEY::default();
-        if unsafe { RegOpenKeyExW(hkey, PCWSTR(cmd_sub_w.as_ptr()), 0, KEY_READ, &mut h_cmd) }
-            .is_ok()
+        if unsafe {
+            RegOpenKeyExW(
+                hkey,
+                PCWSTR(cmd_sub_w.as_ptr()),
+                0,
+                KEY_READ | wow64_view,
+                &mut h_cmd,
+            )
+        }
+        .is_ok()
         {
             if let Some(s) = query_default_or_path_value(h_cmd, None) {
                 let norm = s.replace('/', "\\").to_lowercase();
@@ -227,11 +263,13 @@ fn clean_matching_values_in_key(
         };
 
         if status == ERROR_MORE_DATA {
-            if (name_len as usize) >= name_buf.len() && name_buf.len() < 16384 {
-                name_buf.resize(16384, 0);
-            }
-            if (data_len as usize) > data_buf.len() && data_len <= 16 * 1024 * 1024 {
+            let data_too_small = (data_len as usize) > data_buf.len();
+            if data_too_small && data_len <= 16 * 1024 * 1024 {
                 data_buf.resize(data_len as usize, 0);
+            }
+            if (!data_too_small || (name_len as usize) >= name_buf.len()) && name_buf.len() < 16384
+            {
+                name_buf.resize(16384, 0);
             }
             name_len = name_buf.len() as u32;
             data_len = data_buf.len() as u32;
@@ -414,11 +452,21 @@ fn clean_matching_recursive_subkeys(
         let sub_full_path = format!("{}\\{}", current_key_path, sub);
 
         let is_excluded = excluded_dirs.iter().any(|&e| e == lower);
+        let sub_full_lower = sub_full_path.to_lowercase();
+        let dir_ends_ok = !install_dir_norm.is_empty()
+            && sub_full_lower.ends_with(install_dir_norm)
+            && sub_full_lower
+                .len()
+                .checked_sub(install_dir_norm.len())
+                .map(|prefix_len| {
+                    prefix_len == 0
+                        || matches!(sub_full_lower.as_bytes()[prefix_len - 1], b'\\' | b'~')
+                })
+                .unwrap_or(false);
         let matches_app = !is_excluded
             && ((!app_name.is_empty() && app_name.len() >= 3 && lower == app_name.to_lowercase())
                 || (!app_id.is_empty() && app_id.len() >= 3 && lower == app_id.to_lowercase())
-                || (!install_dir_norm.is_empty()
-                    && sub_full_path.to_lowercase().ends_with(install_dir_norm)));
+                || dir_ends_ok);
 
         if matches_app {
             let full_w = to_wide(&sub_full_path);
@@ -479,6 +527,7 @@ pub(crate) fn clean_audio_policy_config(install_dir_norm: &str, exe_names: &[Str
 
     let mut to_delete = Vec::new();
     let mut index = 0u32;
+    let mut val_name_buf = vec![0u16; 512];
     let mut data_buf = vec![0u8; 2048];
     loop {
         let mut name_buf = [0u16; 512];
@@ -507,7 +556,6 @@ pub(crate) fn clean_audio_policy_config(install_dir_norm: &str, exe_names: &[Str
                 let mut v_idx = 0u32;
                 let mut matches = false;
                 loop {
-                    let mut val_name_buf = [0u16; 512];
                     let mut val_name_len = val_name_buf.len() as u32;
                     let mut val_type = 0u32;
                     let mut data_len = data_buf.len() as u32;
@@ -522,8 +570,16 @@ pub(crate) fn clean_audio_policy_config(install_dir_norm: &str, exe_names: &[Str
                         Some(data_buf.as_mut_ptr()),
                         Some(&mut data_len),
                     );
-                    if v_stat == ERROR_MORE_DATA && data_len <= 1024 * 1024 {
-                        data_buf.resize(data_len as usize, 0);
+                    if v_stat == ERROR_MORE_DATA {
+                        let data_too_small = (data_len as usize) > data_buf.len();
+                        if data_too_small && data_len <= 1024 * 1024 {
+                            data_buf.resize(data_len as usize, 0);
+                        }
+                        if (!data_too_small || (val_name_len as usize) >= val_name_buf.len())
+                            && val_name_buf.len() < 16384
+                        {
+                            val_name_buf.resize(16384, 0);
+                        }
                         val_name_len = val_name_buf.len() as u32;
                         data_len = data_buf.len() as u32;
                         v_stat = RegEnumValueW(
@@ -842,18 +898,20 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
                 let full_entry = format!("{}\\{}", app_paths_base, file_name);
                 let app_paths_base_w = to_wide(app_paths_base);
                 let file_name_w = to_wide(file_name);
+                let wow64_views = [REG_SAM_FLAGS(0), KEY_WOW64_64KEY, KEY_WOW64_32KEY];
                 for (root, _) in hives {
-                    if !key_references_install_dir(root, &full_entry, &install_dir_norm) {
-                        continue;
-                    }
-                    for access in access_views {
+                    for wow64 in wow64_views {
+                        if !key_references_install_dir(root, &full_entry, &install_dir_norm, wow64)
+                        {
+                            continue;
+                        }
                         unsafe {
                             let mut h_paths = HKEY::default();
                             if RegOpenKeyExW(
                                 root,
                                 PCWSTR(app_paths_base_w.as_ptr()),
                                 0,
-                                access,
+                                KEY_WRITE | KEY_READ | wow64,
                                 &mut h_paths,
                             )
                             .is_ok()
@@ -945,7 +1003,10 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
             },
         );
         if mui_count > 0 {
-            logs.push(format!("已清理 Windows MuiCache 资源缓存 ({} 条)", mui_count));
+            logs.push(format!(
+                "已清理 Windows MuiCache 资源缓存 ({} 条)",
+                mui_count
+            ));
         }
     }
 
@@ -1080,7 +1141,10 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
         }
     }
     if run_count > 0 {
-        logs.push(format!("已清理自启动注册项 (Run/RunOnce, {} 条)", run_count));
+        logs.push(format!(
+            "已清理自启动注册项 (Run/RunOnce, {} 条)",
+            run_count
+        ));
     }
 
     // 10. StartupApproved entries (HKCU & HKLM)
@@ -1127,18 +1191,18 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
     }
 
     // 12. Notification Toast Settings
-    if !app_id_lower.is_empty() || app_name_lower.len() >= 4 {
+    if !app_id_lower.is_empty() || app_name_lower.len() >= 4 || !install_dir_norm.is_empty() {
         let mut notif_count = 0;
         for (root, _) in hives {
             notif_count += clean_matching_subkeys_in_key(
                 root,
                 "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings",
                 |sub| {
-                    let lower = sub.to_lowercase();
+                    let lower = sub.replace('/', "\\").to_lowercase();
                     (!app_id_lower.is_empty() && lower == app_id_lower)
-                        || (app_name_lower.len() >= 4
-                            && (lower == app_name_lower
-                                || contains_path_with_boundary(&lower, &install_dir_norm)))
+                        || (app_name_lower.len() >= 4 && lower == app_name_lower)
+                        || (!install_dir_norm.is_empty()
+                            && contains_path_with_boundary(&lower, &install_dir_norm))
                 },
             );
         }
@@ -1158,7 +1222,12 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
                 let class_app = format!("Software\\Classes\\Applications\\{}", file_name);
                 let class_app_w = to_wide(&class_app);
                 for (root, _) in hives {
-                    if !key_references_install_dir(root, &class_app, &install_dir_norm) {
+                    if !key_references_install_dir(
+                        root,
+                        &class_app,
+                        &install_dir_norm,
+                        REG_SAM_FLAGS(0),
+                    ) {
                         continue;
                     }
                     unsafe {
@@ -1267,14 +1336,10 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
 
                 for ext in ext_subs {
                     let open_with_key = format!("{}\\{}\\OpenWithList", file_exts_base, ext);
-                    clean_matching_values_in_key(
-                        HKEY_CURRENT_USER,
-                        &open_with_key,
-                        |_, data| {
-                            let data_str = decode_reg_utf16(data).trim().to_lowercase();
-                            unique_exe_lowers.contains(&data_str)
-                        },
-                    );
+                    clean_matching_values_in_key(HKEY_CURRENT_USER, &open_with_key, |_, data| {
+                        let data_str = decode_reg_utf16(data).trim().to_lowercase();
+                        unique_exe_lowers.contains(&data_str)
+                    });
                 }
             }
         }

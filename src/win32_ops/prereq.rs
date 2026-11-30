@@ -407,16 +407,17 @@ pub fn execute_prereq_command(
             let _ = CloseHandle(sei.hProcess);
 
             let code_i32 = exit_code as i32;
-            let allowed = if success_exit_codes.is_empty() {
-                matches!(code_i32, 0 | 1638 | 3010)
+            const DEFAULT_SUCCESS_CODES: &[i32] = &[0, 1638, 3010];
+            let effective_codes = if success_exit_codes.is_empty() {
+                DEFAULT_SUCCESS_CODES
             } else {
-                success_exit_codes.contains(&code_i32)
+                success_exit_codes
             };
 
-            if !allowed {
+            if !effective_codes.contains(&code_i32) {
                 return Err(format!(
                     "前置环境组件 [{}] 安装未完成，返回退出码: {} (允许的退出码: {:?})",
-                    rule_name, code_i32, success_exit_codes
+                    rule_name, code_i32, effective_codes
                 ));
             }
         } else if !sei.hProcess.is_invalid() && !sei.hProcess.0.is_null() {

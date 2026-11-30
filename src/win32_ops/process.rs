@@ -85,11 +85,7 @@ pub fn is_file_locked(path: &Path) -> bool {
     // Open with GENERIC_WRITE and FILE_SHARE_READ (1) only:
     // - Fails if any process mapped the .exe/.dll as an image section (ERROR_SHARING_VIOLATION 32 or ERROR_ACCESS_DENIED 5)
     // - Fails if any process holds a read handle without FILE_SHARE_WRITE, or any write handle
-    match fs::OpenOptions::new()
-        .write(true)
-        .share_mode(1)
-        .open(path)
-    {
+    match fs::OpenOptions::new().write(true).share_mode(1).open(path) {
         Ok(_file) => false,
         Err(e) => match e.raw_os_error() {
             // 32 = ERROR_SHARING_VIOLATION, 33 = ERROR_LOCK_VIOLATION, 1224 = ERROR_USER_MAPPED_FILE
@@ -271,12 +267,53 @@ fn utf16_field_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end]).trim().to_string()
 }
 
+const RM_EXPLORER: i32 = 4;
+const RM_CRITICAL: i32 = 1000;
+
+/// Core Windows shell/OS processes that must never be force-terminated via `TerminateProcess`.
+pub(crate) fn is_protected_system_process(exe_name_or_path: &str) -> bool {
+    if exe_name_or_path.contains("[系统关键进程]")
+        || exe_name_or_path.contains("[Windows Explorer]")
+    {
+        return true;
+    }
+    let without_tag = exe_name_or_path
+        .split(" [")
+        .next()
+        .unwrap_or(exe_name_or_path)
+        .trim();
+    let basename = Path::new(without_tag)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(without_tag)
+        .to_ascii_lowercase();
+    matches!(
+        basename.as_str(),
+        "explorer.exe"
+            | "svchost.exe"
+            | "csrss.exe"
+            | "lsass.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "services.exe"
+            | "smss.exe"
+            | "dwm.exe"
+            | "system"
+            | "registry"
+            | "fontdrvhost.exe"
+            | "sihost.exe"
+            | "taskhostw.exe"
+            | "searchindexer.exe"
+    )
+}
+
 /// Use Windows Restart Manager (`Rstrtmgr.dll`) to identify all processes holding locks or image mappings
 /// on `locked_files` (including external processes outside `target_install_dir` that loaded a `.dll`).
 pub(crate) fn query_restart_manager_locking_processes(
     locked_files: &[PathBuf],
     self_pid: u32,
 ) -> Vec<(u32, String)> {
+    let cur_pid = unsafe { GetCurrentProcessId() };
     let mut results = Vec::new();
     for info in query_restart_manager_raw(locked_files) {
         let pid = info.process.dw_process_id;
@@ -299,6 +336,12 @@ pub(crate) fn query_restart_manager_locking_processes(
         };
         if !svc_short.is_empty() {
             exe_name = format!("{} [服务: {}]", exe_name, svc_short);
+        } else if info.application_type == RM_EXPLORER
+            && !exe_name.to_ascii_lowercase().contains("explorer.exe")
+        {
+            exe_name = format!("{} [Windows Explorer]", exe_name);
+        } else if info.application_type == RM_CRITICAL && pid != cur_pid {
+            exe_name = format!("{} [系统关键进程]", exe_name);
         }
         if !results.iter().any(|(p, _)| *p == pid) {
             results.push((pid, exe_name));
@@ -406,7 +449,8 @@ pub fn find_running_target_processes(
                                 .replace('/', "\\")
                                 .trim_start_matches("\\\\?\\")
                                 .to_ascii_lowercase();
-                            full_norm == target_dir_norm || full_norm.starts_with(&target_dir_prefix)
+                            full_norm == target_dir_norm
+                                || full_norm.starts_with(&target_dir_prefix)
                         } else {
                             // Only fall back to basename match if we cannot query the process path (e.g. elevated process)
                             // AND the corresponding .exe inside `target_install_dir` is confirmed locked on disk.
@@ -458,6 +502,17 @@ pub fn terminate_running_target_processes(
     let mut killed_any = false;
 
     for (pid, exe_name) in targets {
+        let image_is_protected = query_process_full_path(pid)
+            .as_deref()
+            .map(is_protected_system_process)
+            .unwrap_or(false);
+        if is_protected_system_process(&exe_name) || image_is_protected {
+            logs.push(format!(
+                "已跳过受保护的系统进程，未强制结束: {} (PID: {})",
+                exe_name, pid
+            ));
+            continue;
+        }
         unsafe {
             let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
             let h_res = OpenProcess(access, false, pid)

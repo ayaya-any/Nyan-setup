@@ -39,8 +39,8 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
@@ -185,7 +185,12 @@ impl D2DRenderer {
         }
     }
 
-    pub fn ensure_surface(&mut self, width_px: u32, height_px: u32, dpi: u32) -> Result<(), String> {
+    pub fn ensure_surface(
+        &mut self,
+        width_px: u32,
+        height_px: u32,
+        dpi: u32,
+    ) -> Result<(), String> {
         let w = width_px.max(1);
         let h = height_px.max(1);
         self.dpi_scale = (dpi as f32) / 96.0;
@@ -206,15 +211,9 @@ impl D2DRenderer {
                     ..Default::default()
                 };
                 let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-                let hbm = CreateDIBSection(
-                    self.mem_dc,
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    &mut bits_ptr,
-                    None,
-                    0,
-                )
-                .map_err(|e| format!("CreateDIBSection 失败: {}", e))?;
+                let hbm =
+                    CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+                        .map_err(|e| format!("CreateDIBSection 失败: {}", e))?;
 
                 self.old_obj = SelectObject(self.mem_dc, hbm);
                 self.dib_bitmap = hbm;
@@ -358,7 +357,10 @@ impl D2DRenderer {
             };
             let _ = fmt.SetTrimming(&no_trim, None);
             let wide: Vec<u16> = text.encode_utf16().collect();
-            if let Ok(layout) = self.dwrite_factory.CreateTextLayout(&wide, fmt, 8192.0, 200.0) {
+            if let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(&wide, fmt, 8192.0, 200.0)
+            {
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 if layout.GetMetrics(&mut metrics).is_ok() {
                     return metrics.widthIncludingTrailingWhitespace;
@@ -398,9 +400,9 @@ impl D2DRenderer {
                 continue;
             }
             let wrapped_ok = unsafe {
-                if let Ok(layout) =
-                    self.dwrite_factory
-                        .CreateTextLayout(&wide, fmt, safe_w, 10_000.0)
+                if let Ok(layout) = self
+                    .dwrite_factory
+                    .CreateTextLayout(&wide, fmt, safe_w, 10_000.0)
                 {
                     let mut actual_count = 0u32;
                     let _ = layout.GetLineMetrics(None, &mut actual_count);
@@ -409,7 +411,8 @@ impl D2DRenderer {
                         true
                     } else {
                         if (actual_count as usize) > line_metrics.len() {
-                            line_metrics.resize(actual_count as usize, DWRITE_LINE_METRICS::default());
+                            line_metrics
+                                .resize(actual_count as usize, DWRITE_LINE_METRICS::default());
                         }
                         if layout
                             .GetLineMetrics(
@@ -422,7 +425,8 @@ impl D2DRenderer {
                             for (line_idx, lm) in
                                 line_metrics[..actual_count as usize].iter().enumerate()
                             {
-                                let len = (lm.length as usize).min(wide.len().saturating_sub(offset));
+                                let len =
+                                    (lm.length as usize).min(wide.len().saturating_sub(offset));
                                 let seg = String::from_utf16_lossy(&wide[offset..offset + len])
                                     .trim_end_matches(['\r', '\n'])
                                     .to_string();

@@ -185,9 +185,14 @@ fn stream_entry_to_file<R: Read>(
 
     while remaining > 0 {
         let to_read = (remaining as usize).min(chunk_buf.len());
-        lzma_reader
-            .read_exact(&mut chunk_buf[..to_read])
-            .map_err(|e| format!("从 LZMA2 固实流解压文件 {} 失败: {}", entry_rel_path, e))?;
+        if let Err(e) = lzma_reader.read_exact(&mut chunk_buf[..to_read]) {
+            drop(writer);
+            let _ = fs::remove_file(dest_path);
+            return Err(format!(
+                "从 LZMA2 固实流解压文件 {} 失败: {}",
+                entry_rel_path, e
+            ));
+        }
         hasher.update(&chunk_buf[..to_read]);
         if let Err(e) = writer.write_all(&chunk_buf[..to_read]) {
             drop(writer);
@@ -348,8 +353,13 @@ pub fn extract_package_files_with_context(
         }
     }
 
-    fs::create_dir_all(target_install_dir)
-        .map_err(|e| format!("无法创建目标安装目录 {}: {}", target_install_dir.display(), e))?;
+    fs::create_dir_all(target_install_dir).map_err(|e| {
+        format!(
+            "无法创建目标安装目录 {}: {}",
+            target_install_dir.display(),
+            e
+        )
+    })?;
 
     archive_file
         .seek(SeekFrom::Start(footer.data_offset))
@@ -384,17 +394,11 @@ pub fn extract_package_files_with_context(
             {
                 let dest_clone = temp_dest.clone();
                 temp_files_guard.track(dest_clone.clone());
-                stream_entry_to_file(
-                    &mut lzma_reader,
-                    entry,
-                    &dest_clone,
-                    &mut chunk_buf,
-                    || {
-                        File::create(&dest_clone).map_err(|e| {
-                            format!("释放临时前置安装包 {} 失败: {}", dest_clone.display(), e)
-                        })
-                    },
-                )?;
+                stream_entry_to_file(&mut lzma_reader, entry, &dest_clone, &mut chunk_buf, || {
+                    File::create(&dest_clone).map_err(|e| {
+                        format!("释放临时前置安装包 {} 失败: {}", dest_clone.display(), e)
+                    })
+                })?;
             } else {
                 // Prerequisite already satisfied on system -> discard stream bytes without disk write
                 io::copy(
@@ -417,22 +421,16 @@ pub fn extract_package_files_with_context(
                 .map_err(|e| format!("创建子目录 {} 失败: {}", parent.display(), e))?;
         }
 
-        stream_entry_to_file(
-            &mut lzma_reader,
-            entry,
-            &dest_path,
-            &mut chunk_buf,
-            || {
-                open_output_file_with_retry(
-                    &dest_path,
-                    &entry.relative_path,
-                    kill_locked_processes,
-                    target_install_dir,
-                    &candidate_files,
-                    progress_tx,
-                )
-            },
-        )?;
+        stream_entry_to_file(&mut lzma_reader, entry, &dest_path, &mut chunk_buf, || {
+            open_output_file_with_retry(
+                &dest_path,
+                &entry.relative_path,
+                kill_locked_processes,
+                target_install_dir,
+                &candidate_files,
+                progress_tx,
+            )
+        })?;
 
         bytes_done += entry.uncompressed_size;
         installed_files.push(clean_rel.to_string_lossy().to_string());
@@ -456,9 +454,8 @@ pub fn extract_package_files_with_context(
                     .find(|(r_idx, _, _)| *r_idx == rule_idx)
                 {
                     if let Some(tx) = progress_tx {
-                        let _ = tx.send(InstallProgressEvent::RunningPrerequisite(
-                            rule.name.clone(),
-                        ));
+                        let _ =
+                            tx.send(InstallProgressEvent::RunningPrerequisite(rule.name.clone()));
                     }
                     let exec_res = crate::win32_ops::execute_prereq_command(
                         &rule.name,
@@ -501,9 +498,8 @@ pub fn extract_package_files_with_context(
                 );
                 if !passed {
                     if let Some(tx) = progress_tx {
-                        let _ = tx.send(InstallProgressEvent::RunningPrerequisite(
-                            rule.name.clone(),
-                        ));
+                        let _ =
+                            tx.send(InstallProgressEvent::RunningPrerequisite(rule.name.clone()));
                     }
                     crate::win32_ops::execute_prereq_command(
                         &rule.name,

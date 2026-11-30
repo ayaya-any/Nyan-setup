@@ -261,3 +261,49 @@ fn test_bundled_prerequisite_packaging_and_conditional_execution() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_corrupt_stream_cleans_up_partial_output_file() {
+    let current_exe = std::env::current_exe().expect("current exe");
+    let temp_dir = std::env::temp_dir().join(format!("nyan_test_corrupt_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let src_dir = temp_dir.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    // Non-BCJ binary larger than STREAM_BUF_SIZE so streaming writes chunks before hitting corruption
+    let payload: Vec<u8> = (0..(400 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+    fs::write(src_dir.join("data.bin"), &payload).unwrap();
+
+    let out_installer = temp_dir.join("CorruptSetup.exe");
+    let cfg = PackageConfig {
+        main_exe: "data.bin".to_string(),
+        compression_level: 1,
+        ..Default::default()
+    };
+    build_installer_package(&current_exe, &src_dir, &out_installer, &cfg, None)
+        .expect("build installer");
+
+    let (footer, mut manifest) = read_package_from_exe(&out_installer)
+        .expect("read io")
+        .expect("footer");
+
+    // Simulate a truncated compressed stream so lzma_reader.read_exact fails mid-file
+    manifest.total_compressed_bytes = manifest.total_compressed_bytes.min(64);
+    let out_dir = temp_dir.join("extracted");
+    let res = extract_package_files_with_context(
+        &out_installer,
+        &manifest,
+        &out_dir,
+        false,
+        None,
+        Some(footer),
+        Vec::new(),
+    );
+    assert!(res.is_err(), "Truncated stream must fail extraction");
+    assert!(
+        !out_dir.join("data.bin").exists(),
+        "Partial file must be removed on stream read error"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

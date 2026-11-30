@@ -18,7 +18,7 @@ use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, FileSaveDialog, FOLDERID_Desktop, FOLDERID_Programs, IFileOpenDialog,
+    FOLDERID_Desktop, FOLDERID_Programs, FileOpenDialog, FileSaveDialog, IFileOpenDialog,
     IFileSaveDialog, IShellItem, IShellLinkW, SHCreateItemFromParsingName, SHGetKnownFolderPath,
     ShellExecuteW, ShellLink, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
     FOS_PICKFOLDERS, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
@@ -63,7 +63,10 @@ unsafe fn take_cotask_pwstr(pwstr: PWSTR) -> Option<String> {
 }
 
 pub fn to_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 /// Quote a single argument according to Windows `CommandLineToArgvW` rules.
@@ -217,10 +220,9 @@ pub fn pick_folder_dialog(owner: HWND, title: &str, initial_dir: Option<&Path>) 
             }
             if probe.is_dir() {
                 let dir_w = to_wide(&probe.to_string_lossy());
-                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
-                    PCWSTR(dir_w.as_ptr()),
-                    None,
-                ) {
+                if let Ok(item) =
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None)
+                {
                     let _ = dialog.SetFolder(&item);
                 }
             }
@@ -336,9 +338,8 @@ pub fn create_shell_shortcut(
 
     let _com = ComGuard::init_sta();
     unsafe {
-        let shell_link: IShellLinkW =
-            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("初始化 IShellLinkW 失败: {}", e))?;
+        let shell_link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("初始化 IShellLinkW 失败: {}", e))?;
 
         let target_w = to_wide(&target_exe.to_string_lossy());
         shell_link
@@ -470,16 +471,15 @@ pub fn run_demo_app_greeting() {
 /// Create a ready-to-pack demo source folder containing a runnable executable and sample assets.
 pub fn create_demo_app_directory(base_dir: &Path) -> Result<(PathBuf, String), String> {
     let demo_src = base_dir.join("demo_app_source");
-    fs::create_dir_all(demo_src.join("assets"))
-        .map_err(|e| format!("无法创建演示目录: {}", e))?;
+    fs::create_dir_all(demo_src.join("assets")).map_err(|e| format!("无法创建演示目录: {}", e))?;
     fs::create_dir_all(demo_src.join("config"))
         .map_err(|e| format!("无法创建配置子目录: {}", e))?;
 
     // Copy pure stub as `NyanApp.exe` and also create a marker `nyan_demo_app.json`
     // so when `NyanApp.exe` is double-clicked, it recognizes it's the demo target app!
     let cur_exe = env::current_exe().map_err(|e| format!("无法获取当前程序路径: {}", e))?;
-    let stub = extract_pure_stub_bytes(&cur_exe)
-        .map_err(|e| format!("提取演示程序 Stub 失败: {}", e))?;
+    let stub =
+        extract_pure_stub_bytes(&cur_exe).map_err(|e| format!("提取演示程序 Stub 失败: {}", e))?;
     fs::write(demo_src.join("NyanApp.exe"), stub)
         .map_err(|e| format!("写入演示主程序 NyanApp.exe 失败: {}", e))?;
 

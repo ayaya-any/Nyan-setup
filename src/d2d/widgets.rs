@@ -152,7 +152,13 @@ impl D2DRenderer {
             let text_w = self.measure_text_width(label, fmt);
             let total_w = (icon_size + gap + text_w).min(rect.w - 4.0);
             let start_x = rect.x + (rect.w - total_w) * 0.5;
-            self.draw_icon(ic, start_x + icon_size * 0.5, rect.y + rect.h * 0.5, icon_size, fg);
+            self.draw_icon(
+                ic,
+                start_x + icon_size * 0.5,
+                rect.y + rect.h * 0.5,
+                icon_size,
+                fg,
+            );
             let text_rect = RectF::new(
                 start_x + icon_size + gap,
                 rect.y,
@@ -161,7 +167,15 @@ impl D2DRenderer {
             );
             self.draw_text(label, fmt, text_rect, fg, 0, 1, false);
         } else {
-            self.draw_text(label, &self.font_body_bold, rect.inset(2.0, 0.0), fg, 1, 1, false);
+            self.draw_text(
+                label,
+                &self.font_body_bold,
+                rect.inset(2.0, 0.0),
+                fg,
+                1,
+                1,
+                false,
+            );
         }
     }
 
@@ -188,9 +202,9 @@ impl D2DRenderer {
         let clamped = caret_pos.min(char_len);
         let scroll_x = self.text_field_scroll_x(rect, value, clamped);
         let prefix_b = TextInputState::byte_index_of_char(value, clamped);
-        let caret_x_dip =
-            (inner.x - scroll_x + self.measure_text_width(&value[..prefix_b], &self.font_body))
-                .clamp(inner.x, inner.x + inner.w);
+        let caret_x_dip = (inner.x - scroll_x
+            + self.measure_text_width(&value[..prefix_b], &self.font_body))
+        .clamp(inner.x, inner.x + inner.w);
         let caret_y_dip = rect.y + rect.h;
 
         let scale = self.dpi_scale.max(1.0);
@@ -236,9 +250,7 @@ impl D2DRenderer {
             let _ = self
                 .font_body
                 .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            let _ = self
-                .font_body
-                .SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = self.font_body.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             let no_trim = DWRITE_TRIMMING {
                 granularity: DWRITE_TRIMMING_GRANULARITY_NONE,
                 delimiter: 0,
@@ -246,15 +258,21 @@ impl D2DRenderer {
             };
             let _ = self.font_body.SetTrimming(&no_trim, None);
             let wide: Vec<u16> = value.encode_utf16().collect();
-            if let Ok(layout) = self
-                .dwrite_factory
-                .CreateTextLayout(&wide, &self.font_body, 8192.0, 200.0)
+            if let Ok(layout) =
+                self.dwrite_factory
+                    .CreateTextLayout(&wide, &self.font_body, 8192.0, 200.0)
             {
                 let mut is_trailing = BOOL(0);
                 let mut is_inside = BOOL(0);
                 let mut metrics = DWRITE_HIT_TEST_METRICS::default();
                 if layout
-                    .HitTestPoint(target_x, 0.0, &mut is_trailing, &mut is_inside, &mut metrics)
+                    .HitTestPoint(
+                        target_x,
+                        0.0,
+                        &mut is_trailing,
+                        &mut is_inside,
+                        &mut metrics,
+                    )
                     .is_ok()
                 {
                     let utf16_pos = (metrics.textPosition
@@ -328,7 +346,15 @@ impl D2DRenderer {
         } else {
             palette.text_secondary
         };
-        self.draw_text(label, &self.font_caption, label_rect, label_color, 0, 1, false);
+        self.draw_text(
+            label,
+            &self.font_caption,
+            label_rect,
+            label_color,
+            0,
+            1,
+            false,
+        );
 
         self.fill_rounded_rect(rect, 8.0, palette.surface_variant);
         let (border_col, stroke) = if focused {
@@ -381,7 +407,9 @@ impl D2DRenderer {
             inner.h,
         );
         unsafe {
-            let _ = self.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = self
+                .font_body
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             let _ = self
                 .font_body
                 .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -405,9 +433,9 @@ impl D2DRenderer {
 
         if focused && caret_visible {
             let b_caret = TextInputState::byte_index_of_char(value, caret_pos);
-            let cx =
-                (inner.x - scroll_x + self.measure_text_width(&value[..b_caret], &self.font_body))
-                    .clamp(inner.x + 1.0, inner.x + inner.w - 1.5);
+            let cx = (inner.x - scroll_x
+                + self.measure_text_width(&value[..b_caret], &self.font_body))
+            .clamp(inner.x + 1.0, inner.x + inner.w - 1.5);
             self.draw_line(
                 cx,
                 inner.y + 4.0,
@@ -434,14 +462,21 @@ impl D2DRenderer {
         palette: &MaterialPalette,
     ) {
         if !label.is_empty() {
-            let label_rect =
-                RectF::new(rect.x + 2.0, rect.y - 20.0, (rect.w - 2.0).max(0.0), 18.0);
+            let label_rect = RectF::new(rect.x + 2.0, rect.y - 20.0, (rect.w - 2.0).max(0.0), 18.0);
             let label_color = if is_open {
                 palette.primary
             } else {
                 palette.text_secondary
             };
-            self.draw_text(label, &self.font_caption, label_rect, label_color, 0, 1, false);
+            self.draw_text(
+                label,
+                &self.font_caption,
+                label_rect,
+                label_color,
+                0,
+                1,
+                false,
+            );
         }
 
         let bg = if is_open {
@@ -560,7 +595,13 @@ impl D2DRenderer {
             }
 
             if is_sel {
-                self.draw_icon(VectorIcon::Check, ir.x + 14.0, ir.y + item_h * 0.5, 12.0, palette.primary);
+                self.draw_icon(
+                    VectorIcon::Check,
+                    ir.x + 14.0,
+                    ir.y + item_h * 0.5,
+                    12.0,
+                    palette.primary,
+                );
             }
 
             let fg = if is_hov {

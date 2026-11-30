@@ -19,7 +19,7 @@ use std::thread;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_USER};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer, WM_USER};
 
 pub(crate) const WM_APP_BUILD_EVENT: u32 = WM_USER + 101;
 pub(crate) const TIMER_ANIM: usize = 1;
@@ -69,7 +69,7 @@ pub enum PrereqDropdown {
     ElevateMode,
 }
 
-pub(crate) type WrappedLogsCache = (usize, i32, Vec<(String, String)>);
+pub(crate) type WrappedLogsCache = (u64, i32, Vec<(String, String)>);
 
 pub struct StudioWindowState {
     pub hwnd: HWND,
@@ -108,6 +108,7 @@ pub struct StudioWindowState {
     pub build_target_progress: f32,
     pub build_status_text: String,
     pub build_logs: Vec<String>,
+    pub build_logs_rev: u64,
     pub(crate) wrapped_build_logs_cache: RefCell<WrappedLogsCache>,
     pub last_built_exe: Option<PathBuf>,
     pub last_built_size: u64,
@@ -149,11 +150,13 @@ impl StudioWindowState {
             is_building: false,
             build_progress: 0.0,
             build_target_progress: 0.0,
-            build_status_text: "就绪：点击右下角“开始构建安装包”合成单文件静态 CRT 安装程序".to_string(),
+            build_status_text: "就绪：点击右下角“开始构建安装包”合成单文件静态 CRT 安装程序"
+                .to_string(),
             build_logs: vec![
                 "[系统] Nyan Setup Studio 已就绪 (Direct2D + DirectWrite / 静态 CRT)".to_string(),
                 "[提示] 已自动加载演示应用源目录，可直接点击右下角按钮构建测试。".to_string(),
             ],
+            build_logs_rev: 1,
             wrapped_build_logs_cache: RefCell::new((0, 0, Vec::new())),
             last_built_exe: None,
             last_built_size: 0,
@@ -201,7 +204,26 @@ impl StudioWindowState {
         }
     }
 
+    pub fn push_build_log(&mut self, line: String) {
+        self.build_logs.push(line);
+        self.build_logs_rev = self.build_logs_rev.wrapping_add(1);
+    }
+
+    pub fn clear_build_logs(&mut self) {
+        self.build_logs.clear();
+        self.build_logs_rev = self.build_logs_rev.wrapping_add(1);
+    }
+
+    pub fn cancel_pending_rescan(&self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_DEBOUNCE);
+            }
+        }
+    }
+
     pub fn rescan_source_dir(&mut self) {
+        self.cancel_pending_rescan();
         let p = PathBuf::from(&self.source_dir);
         match collect_source_files(&p) {
             Ok(list) => {
@@ -261,19 +283,16 @@ impl StudioWindowState {
             FocusedField::DefaultInstallDir => Some(&self.config.default_install_dir),
             FocusedField::OutputExe => Some(&self.output_exe),
             FocusedField::Services => Some(&self.services_input),
-            FocusedField::PrereqName => self
-                .config
-                .prerequisites
-                .get(idx)
-                .map(|r| r.name.as_str()),
-            FocusedField::PrereqTarget => self
-                .config
-                .prerequisites
-                .get(idx)
-                .map(|r| match &r.condition {
-                    PrereqCondition::Registry { subkey, .. } => subkey.as_str(),
-                    PrereqCondition::File { path, .. } => path.as_str(),
-                }),
+            FocusedField::PrereqName => self.config.prerequisites.get(idx).map(|r| r.name.as_str()),
+            FocusedField::PrereqTarget => {
+                self.config
+                    .prerequisites
+                    .get(idx)
+                    .map(|r| match &r.condition {
+                        PrereqCondition::Registry { subkey, .. } => subkey.as_str(),
+                        PrereqCondition::File { path, .. } => path.as_str(),
+                    })
+            }
             FocusedField::PrereqValueName => self.config.prerequisites.get(idx).and_then(|r| {
                 if let PrereqCondition::Registry { value_name, .. } = &r.condition {
                     Some(value_name.as_str())
@@ -281,34 +300,31 @@ impl StudioWindowState {
                     None
                 }
             }),
-            FocusedField::PrereqExpected => self
-                .config
-                .prerequisites
-                .get(idx)
-                .map(|r| match &r.condition {
-                    PrereqCondition::Registry { expected, .. } => expected.as_str(),
-                    PrereqCondition::File {
-                        expected_version, ..
-                    } => expected_version.as_str(),
-                }),
-            FocusedField::PrereqActionPrimary => self
-                .config
-                .prerequisites
-                .get(idx)
-                .map(|r| match &r.action {
+            FocusedField::PrereqExpected => {
+                self.config
+                    .prerequisites
+                    .get(idx)
+                    .map(|r| match &r.condition {
+                        PrereqCondition::Registry { expected, .. } => expected.as_str(),
+                        PrereqCondition::File {
+                            expected_version, ..
+                        } => expected_version.as_str(),
+                    })
+            }
+            FocusedField::PrereqActionPrimary => {
+                self.config.prerequisites.get(idx).map(|r| match &r.action {
                     PrereqAction::RunBundledExe { source_file, .. } => source_file.as_str(),
                     PrereqAction::RunCommand { program, .. } => program.as_str(),
                     PrereqAction::PromptAndAbort { message, .. } => message.as_str(),
-                }),
-            FocusedField::PrereqActionSecondary => self
-                .config
-                .prerequisites
-                .get(idx)
-                .map(|r| match &r.action {
+                })
+            }
+            FocusedField::PrereqActionSecondary => {
+                self.config.prerequisites.get(idx).map(|r| match &r.action {
                     PrereqAction::RunBundledExe { args, .. } => args.as_str(),
                     PrereqAction::RunCommand { args, .. } => args.as_str(),
                     PrereqAction::PromptAndAbort { download_url, .. } => download_url.as_str(),
-                }),
+                })
+            }
         }
     }
 
@@ -353,9 +369,7 @@ impl StudioWindowState {
                     PrereqCondition::Registry { .. } => {
                         Some(RectF::new(ex + 204.0, card.y + 210.0, ew - 204.0, 34.0))
                     }
-                    PrereqCondition::File { .. } => {
-                        Some(RectF::new(ex, card.y + 210.0, ew, 34.0))
-                    }
+                    PrereqCondition::File { .. } => Some(RectF::new(ex, card.y + 210.0, ew, 34.0)),
                 }
             }
             FocusedField::PrereqValueName => {
@@ -411,9 +425,9 @@ impl StudioWindowState {
         } else {
             0
         };
-        let char_idx =
-            self.renderer
-                .hit_test_text_field_char(rect, &val, click_x, cur_caret);
+        let char_idx = self
+            .renderer
+            .hit_test_text_field_char(rect, &val, click_x, cur_caret);
         if self.focused_field == field && shift_down {
             self.text_input.set_caret(&val, char_idx, true);
         } else {
@@ -438,19 +452,16 @@ impl StudioWindowState {
             FocusedField::DefaultInstallDir => Some(&mut self.config.default_install_dir),
             FocusedField::OutputExe => Some(&mut self.output_exe),
             FocusedField::Services => Some(&mut self.services_input),
-            FocusedField::PrereqName => self
-                .config
-                .prerequisites
-                .get_mut(idx)
-                .map(|r| &mut r.name),
-            FocusedField::PrereqTarget => self
-                .config
-                .prerequisites
-                .get_mut(idx)
-                .map(|r| match &mut r.condition {
-                    PrereqCondition::Registry { subkey, .. } => subkey,
-                    PrereqCondition::File { path, .. } => path,
-                }),
+            FocusedField::PrereqName => self.config.prerequisites.get_mut(idx).map(|r| &mut r.name),
+            FocusedField::PrereqTarget => {
+                self.config
+                    .prerequisites
+                    .get_mut(idx)
+                    .map(|r| match &mut r.condition {
+                        PrereqCondition::Registry { subkey, .. } => subkey,
+                        PrereqCondition::File { path, .. } => path,
+                    })
+            }
             FocusedField::PrereqValueName => self.config.prerequisites.get_mut(idx).and_then(|r| {
                 if let PrereqCondition::Registry { value_name, .. } = &mut r.condition {
                     Some(value_name)
@@ -458,34 +469,37 @@ impl StudioWindowState {
                     None
                 }
             }),
-            FocusedField::PrereqExpected => self
-                .config
-                .prerequisites
-                .get_mut(idx)
-                .map(|r| match &mut r.condition {
-                    PrereqCondition::Registry { expected, .. } => expected,
-                    PrereqCondition::File {
-                        expected_version, ..
-                    } => expected_version,
-                }),
-            FocusedField::PrereqActionPrimary => self
-                .config
-                .prerequisites
-                .get_mut(idx)
-                .map(|r| match &mut r.action {
-                    PrereqAction::RunBundledExe { source_file, .. } => source_file,
-                    PrereqAction::RunCommand { program, .. } => program,
-                    PrereqAction::PromptAndAbort { message, .. } => message,
-                }),
-            FocusedField::PrereqActionSecondary => self
-                .config
-                .prerequisites
-                .get_mut(idx)
-                .map(|r| match &mut r.action {
-                    PrereqAction::RunBundledExe { args, .. } => args,
-                    PrereqAction::RunCommand { args, .. } => args,
-                    PrereqAction::PromptAndAbort { download_url, .. } => download_url,
-                }),
+            FocusedField::PrereqExpected => {
+                self.config
+                    .prerequisites
+                    .get_mut(idx)
+                    .map(|r| match &mut r.condition {
+                        PrereqCondition::Registry { expected, .. } => expected,
+                        PrereqCondition::File {
+                            expected_version, ..
+                        } => expected_version,
+                    })
+            }
+            FocusedField::PrereqActionPrimary => {
+                self.config
+                    .prerequisites
+                    .get_mut(idx)
+                    .map(|r| match &mut r.action {
+                        PrereqAction::RunBundledExe { source_file, .. } => source_file,
+                        PrereqAction::RunCommand { program, .. } => program,
+                        PrereqAction::PromptAndAbort { message, .. } => message,
+                    })
+            }
+            FocusedField::PrereqActionSecondary => {
+                self.config
+                    .prerequisites
+                    .get_mut(idx)
+                    .map(|r| match &mut r.action {
+                        PrereqAction::RunBundledExe { args, .. } => args,
+                        PrereqAction::RunCommand { args, .. } => args,
+                        PrereqAction::PromptAndAbort { download_url, .. } => download_url,
+                    })
+            }
         }
     }
 
@@ -495,9 +509,10 @@ impl StudioWindowState {
         }
         self.rescan_source_dir();
         if self.scanned_files.is_empty() {
-            self.build_status_text = "错误：源目录为空或不存在，请先选择有效的源文件夹！".to_string();
-            self.build_logs
-                .push(format!("[错误] 源目录无效: {}", self.source_dir));
+            self.build_status_text =
+                "错误：源目录为空或不存在，请先选择有效的源文件夹！".to_string();
+            let err_line = format!("[错误] 源目录无效: {}", self.source_dir);
+            self.push_build_log(err_line);
             self.invalidate();
             return;
         }
@@ -532,14 +547,14 @@ impl StudioWindowState {
         self.build_progress = 0.02;
         self.build_target_progress = 0.05;
         self.build_status_text = "正在扫描并准备打包源文件...".to_string();
-        self.build_logs.clear();
-        self.build_logs.push(format!(
+        self.clear_build_logs();
+        self.push_build_log(format!(
             "[开始构建] 应用: {} v{} | 源目录: {}",
             cfg.app_name,
             cfg.app_version,
             source_path.display()
         ));
-        self.build_logs.push(format!(
+        self.push_build_log(format!(
             "[配置] 引擎: LZMA2 固实压缩 (Lv.{}) + x86 BCJ 预过滤 | 静态 CRT Stub",
             cfg.compression_level
         ));
@@ -588,8 +603,7 @@ impl StudioWindowState {
                         "正在压缩 ({}/{}): {}",
                         current_index, total_files, relative_path
                     );
-                    self.build_logs
-                        .push(format!("  + 压缩并写入: {}", relative_path));
+                    self.push_build_log(format!("  + 压缩并写入: {}", relative_path));
                 }
                 BuildProgressEvent::Finalizing => {
                     self.build_target_progress = 0.95;
@@ -611,20 +625,19 @@ impl StudioWindowState {
                         total_files,
                         format_bytes(final_installer_bytes)
                     );
-                    self.build_logs.push(format!(
+                    self.push_build_log(format!(
                         "[完成] 原始数据: {} -> 安装包总大小 (含 Stub): {}",
                         format_bytes(uncompressed_bytes),
                         format_bytes(final_installer_bytes)
                     ));
-                    self.build_logs
-                        .push(format!("[输出文件] {}", output_path.display()));
+                    self.push_build_log(format!("[输出文件] {}", output_path.display()));
                 }
                 BuildProgressEvent::Error(err) => {
                     self.is_building = false;
                     self.build_progress = 0.0;
                     self.build_target_progress = 0.0;
                     self.build_status_text = format!("构建失败: {}", err);
-                    self.build_logs.push(format!("[错误] {}", err));
+                    self.push_build_log(format!("[错误] {}", err));
                 }
             }
         }

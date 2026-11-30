@@ -91,7 +91,10 @@ pub fn parse_ico(bytes: &[u8]) -> Result<Vec<IcoFrame>, String> {
         let size = u32_at(bytes, e + 8).ok_or_else(bad)? as usize;
         let off = u32_at(bytes, e + 12).ok_or_else(bad)? as usize;
         let end = off.checked_add(size).ok_or_else(bad)?;
-        let data = bytes.get(off..end).filter(|d| !d.is_empty()).ok_or_else(bad)?;
+        let data = bytes
+            .get(off..end)
+            .filter(|d| !d.is_empty())
+            .ok_or_else(bad)?;
         let is_png = data.starts_with(PNG_SIGNATURE);
         let is_dib = data.len() >= 40 && u32_at(data, 0) == Some(40);
         if !(is_png || is_dib) {
@@ -102,8 +105,16 @@ pub fn parse_ico(bytes: &[u8]) -> Result<Vec<IcoFrame>, String> {
             width: dim(entry[0]),
             height: dim(entry[1]),
             color_count: entry[2],
-            planes: if entry[4] == 0 && entry[5] == 0 && is_png { 1 } else { u16_at(bytes, e + 4).unwrap_or(1) },
-            bit_count: if is_png && u16_at(bytes, e + 6) == Some(0) { 32 } else { u16_at(bytes, e + 6).unwrap_or(32) },
+            planes: if entry[4] == 0 && entry[5] == 0 && is_png {
+                1
+            } else {
+                u16_at(bytes, e + 4).unwrap_or(1)
+            },
+            bit_count: if is_png && u16_at(bytes, e + 6) == Some(0) {
+                32
+            } else {
+                u16_at(bytes, e + 6).unwrap_or(32)
+            },
             data: data.to_vec(),
         });
     }
@@ -301,7 +312,8 @@ pub fn decode_ico(ico: &[u8], size: u32) -> Option<IconImage> {
 fn get_existing_icon_ids(exe_path: &Path) -> Vec<u16> {
     let path_w = crate::win32_ops::to_wide(&exe_path.to_string_lossy());
     unsafe {
-        if let Ok(module) = LoadLibraryExW(PCWSTR(path_w.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE) {
+        if let Ok(module) = LoadLibraryExW(PCWSTR(path_w.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE)
+        {
             let res = FindResourceW(module, PCWSTR(ICON_GROUP_ID as *const u16), RT_GROUP_ICON);
             if !res.is_invalid() {
                 if let Ok(mem) = LoadResource(module, res) {
@@ -314,7 +326,10 @@ fn get_existing_icon_ids(exe_path: &Path) -> Vec<u16> {
                         for i in 0..count {
                             let entry_off = 6 + 14 * i;
                             if entry_off + 14 <= len {
-                                let id = u16::from_le_bytes([data[entry_off + 12], data[entry_off + 13]]);
+                                let id = u16::from_le_bytes([
+                                    data[entry_off + 12],
+                                    data[entry_off + 13],
+                                ]);
                                 ids.push(id);
                             }
                         }
@@ -382,15 +397,17 @@ pub fn apply_icon_to_exe(exe_path: &Path, ico: &[u8]) -> Result<(), String> {
             // Only purge old icon IDs that actually existed and are not overwritten by new frames
             for old_id in old_ids {
                 if (old_id as usize) > frames.len() {
-                    let _ = UpdateResourceW(handle, RT_ICON, id(old_id as usize), RES_LANG, None, 0);
+                    let _ =
+                        UpdateResourceW(handle, RT_ICON, id(old_id as usize), RES_LANG, None, 0);
                 }
             }
             Ok(())
         };
 
         match write() {
-            Ok(()) => EndUpdateResourceW(handle, false)
-                .map_err(|e| format!("提交图标资源失败: {}", e)),
+            Ok(()) => {
+                EndUpdateResourceW(handle, false).map_err(|e| format!("提交图标资源失败: {}", e))
+            }
             Err(e) => {
                 let _ = EndUpdateResourceW(handle, true);
                 Err(e)
@@ -492,7 +509,11 @@ pub mod tests {
         }
         // The built-in die-cut icon sits inside transparent padding, so it must be enlarged.
         let big = decode(128).unwrap();
-        assert!(big.art_scale > 1.05 && big.art_scale < 1.3, "{}", big.art_scale);
+        assert!(
+            big.art_scale > 1.05 && big.art_scale < 1.3,
+            "{}",
+            big.art_scale
+        );
         assert_eq!(pick_size(28.0), 32);
         assert_eq!(pick_size(33.0), 48);
         assert_eq!(pick_size(1000.0), 256);
@@ -524,7 +545,11 @@ pub mod tests {
         let _ = fs::remove_file(&tmp);
 
         let frames = parse_ico(&ico).unwrap();
-        assert_eq!(u16::from_le_bytes([group[4], group[5]]), 1, "one frame in group");
+        assert_eq!(
+            u16::from_le_bytes([group[4], group[5]]),
+            1,
+            "one frame in group"
+        );
         assert_eq!(first, frames[0].data, "RT_ICON #1 equals custom frame");
         assert!(!second_exists, "stale frames of the old icon were removed");
     }

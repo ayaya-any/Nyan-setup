@@ -217,8 +217,8 @@ pub fn write_uninstaller_files(
         .map_err(|e| format!("写入卸载程序 {} 失败: {}", unins_exe.display(), e))?;
 
     let unins_dat = install_dir.join(UNINSTALL_DATA_FILE);
-    let json = serde_json::to_vec_pretty(receipt)
-        .map_err(|e| format!("序列化卸载清单失败: {}", e))?;
+    let json =
+        serde_json::to_vec_pretty(receipt).map_err(|e| format!("序列化卸载清单失败: {}", e))?;
     fs::write(&unins_dat, json)
         .map_err(|e| format!("写入卸载清单 {} 失败: {}", unins_dat.display(), e))?;
 
@@ -357,6 +357,32 @@ pub fn is_safe_application_folder(path: &Path) -> bool {
     true
 }
 
+fn is_safe_shortcut_to_remove(shortcut_path: &Path, is_desktop: bool) -> bool {
+    if shortcut_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let is_lnk = shortcut_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("lnk"))
+        .unwrap_or(false);
+    if !is_lnk {
+        return false;
+    }
+    let Some((sc_norm, _)) = normalize_windows_path(shortcut_path) else {
+        return false;
+    };
+    if let Some(known_dir) = get_known_folder_path(is_desktop) {
+        if let Some((dir_norm, _)) = normalize_windows_path(&known_dir) {
+            return sc_norm.starts_with(&format!("{}\\", dir_norm));
+        }
+    }
+    true
+}
+
 /// Perform uninstallation based on `UninstallReceipt`.
 pub fn execute_uninstall_steps(receipt: &UninstallReceipt) -> Vec<String> {
     let mut logs = Vec::new();
@@ -384,9 +410,13 @@ pub fn execute_uninstall_steps(receipt: &UninstallReceipt) -> Vec<String> {
         logs.push(l);
     }
 
-    // 1. Delete installed files & directories
+    // 1. Delete installed files & directories (strictly validated against path traversal)
     for rel in receipt.installed_files.iter().rev() {
-        let target = install_dir.join(rel);
+        let Ok(clean_rel) = crate::package::sanitize_relative_path(rel) else {
+            logs.push(format!("已跳过不安全的卸载清单路径: {}", rel));
+            continue;
+        };
+        let target = install_dir.join(&clean_rel);
         if target.exists() {
             if target.is_dir() {
                 let _ = fs::remove_dir(&target);
@@ -407,33 +437,35 @@ pub fn execute_uninstall_steps(receipt: &UninstallReceipt) -> Vec<String> {
     // 2. Delete shortcuts & Start Menu application folder
     if let Some(ref desk) = receipt.desktop_shortcut {
         let p = PathBuf::from(desk);
-        if p.exists() && fs::remove_file(&p).is_ok() {
+        if is_safe_shortcut_to_remove(&p, true) && p.exists() && fs::remove_file(&p).is_ok() {
             logs.push(format!("已清理桌面快捷方式: {}", p.display()));
         }
     }
     if let Some(ref menu) = receipt.start_menu_shortcut {
         let p = PathBuf::from(menu);
-        if p.exists() && fs::remove_file(&p).is_ok() {
-            logs.push(format!("已清理开始菜单快捷方式: {}", p.display()));
-        }
-        if let Some(parent) = p.parent() {
-            if let Some(prog_dir) = get_known_folder_path(false) {
-                if parent != prog_dir && parent.starts_with(&prog_dir) {
-                    // Try removing any lingering auxiliary shortcuts/files in this dedicated app folder
-                    if let Ok(entries) = fs::read_dir(parent) {
-                        for entry in entries.flatten() {
-                            let ep = entry.path();
-                            if ep.is_file() {
-                                let _ = fs::remove_file(&ep);
+        if is_safe_shortcut_to_remove(&p, false) {
+            if p.exists() && fs::remove_file(&p).is_ok() {
+                logs.push(format!("已清理开始菜单快捷方式: {}", p.display()));
+            }
+            if let Some(parent) = p.parent() {
+                if let Some(prog_dir) = get_known_folder_path(false) {
+                    if parent != prog_dir && parent.starts_with(&prog_dir) {
+                        // Try removing any lingering auxiliary `.lnk` files in this dedicated app folder
+                        if let Ok(entries) = fs::read_dir(parent) {
+                            for entry in entries.flatten() {
+                                let ep = entry.path();
+                                if ep.is_file() {
+                                    let _ = fs::remove_file(&ep);
+                                }
                             }
                         }
+                        if fs::remove_dir(parent).is_ok() {
+                            logs.push(format!("已清理开始菜单程序组目录: {}", parent.display()));
+                        }
                     }
-                    if fs::remove_dir(parent).is_ok() {
-                        logs.push(format!("已清理开始菜单程序组目录: {}", parent.display()));
-                    }
+                } else {
+                    let _ = fs::remove_dir(parent);
                 }
-            } else {
-                let _ = fs::remove_dir(parent);
             }
         }
     }
@@ -454,13 +486,39 @@ pub fn execute_uninstall_steps(receipt: &UninstallReceipt) -> Vec<String> {
     logs
 }
 
+/// Build the `cmd.exe` command-line arguments for delayed self-deletion, or return `None` if
+/// either path contains characters (`"`, `%`, or control chars) that could alter `cmd.exe` parsing.
+pub(crate) fn build_self_delete_cmd_args(unins_exe: &Path, install_dir: &Path) -> Option<String> {
+    let unins_str = unins_exe.to_string_lossy();
+    let dir_str = install_dir.to_string_lossy();
+
+    // Reject quotes, control chars, and `%` (cmd.exe still expands `%VAR%` inside double quotes).
+    let is_cmd_safe = |s: &str| !s.chars().any(|c| c == '"' || c == '%' || c.is_control());
+    if !is_cmd_safe(&unins_str) || !is_cmd_safe(&dir_str) {
+        return None;
+    }
+
+    let rmdir_part = if is_safe_application_folder(install_dir) {
+        format!(" & rmdir \"{}\" 2>nul", dir_str)
+    } else {
+        String::new()
+    };
+
+    // Parenthesize the FOR loop so `& rmdir` runs once AFTER the retry loop finishes,
+    // instead of being parsed as part of the FOR `do` body.
+    Some(format!(
+        "/V:OFF /C (for /L %i in (1,1,10) do @(if exist \"{}\" (del /F /Q \"{}\" 2>nul & if exist \"{}\" ping 127.0.0.1 -n 2 >nul))){}",
+        unins_str, unins_str, unins_str, rmdir_part
+    ))
+}
+
 /// Schedule self-deletion of `unins000.exe` and (only if empty) `install_dir` after the uninstaller exits.
 /// Never runs `rmdir /S /Q` so untracked user data inside `install_dir` is never destroyed.
 pub fn schedule_self_delete(unins_exe: &Path, install_dir: &Path) {
     let unins_str = unins_exe.to_string_lossy();
-    let dir_str = install_dir.to_string_lossy();
 
-    // Register a reboot-time deletion fallback for `unins000.exe` in case AV/OS locks delay removal.
+    // Register a reboot-time deletion fallback for `unins000.exe` in case AV/OS locks delay removal
+    // or the path contains `%` / unsafe cmd.exe characters.
     let unins_w = to_wide(&unins_str);
     unsafe {
         let _ = MoveFileExW(
@@ -470,24 +528,9 @@ pub fn schedule_self_delete(unins_exe: &Path, install_dir: &Path) {
         );
     }
 
-    // Guard against embedded control chars or quotes that could break cmd.exe parsing.
-    let is_cmd_safe = |s: &str| !s.chars().any(|c| c == '"' || c.is_control());
-    if !is_cmd_safe(&unins_str) || !is_cmd_safe(&dir_str) {
+    let Some(cmd_args) = build_self_delete_cmd_args(unins_exe, install_dir) else {
         return;
-    }
-
-    let rmdir_part = if is_safe_application_folder(install_dir) {
-        format!(" & rmdir \"{}\" 2>nul", dir_str)
-    } else {
-        String::new()
     };
-
-    // Retry deletion up to 10 times (~10s) so slow process shutdown or AV scans do not leave unins000.exe behind.
-    // Once deleted, subsequent iterations short-circuit immediately via `if exist`.
-    let cmd_args = format!(
-        "/V:OFF /C for /L %i in (1,1,10) do @(if exist \"{}\" (del /F /Q \"{}\" 2>nul & if exist \"{}\" ping 127.0.0.1 -n 2 >nul)){}",
-        unins_str, unins_str, unins_str, rmdir_part
-    );
 
     let cmd_exe = std::env::var("ComSpec")
         .ok()

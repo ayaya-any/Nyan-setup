@@ -33,9 +33,7 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, MB_ICONERROR, MB_OK, SW_SHOWNORMAL,
-};
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, SW_SHOWNORMAL};
 
 fn enable_high_dpi() {
     unsafe {
@@ -70,8 +68,7 @@ fn installer_needs_service_elevation(manifest: &PackageManifest) -> bool {
         .iter()
         .map(|file| file.relative_path.clone())
         .collect();
-    let services =
-        discover_application_services(&install_dir, &files, &manifest.config.services);
+    let services = discover_application_services(&install_dir, &files, &manifest.config.services);
     services.iter().any(|name| {
         matches!(
             query_service_state(name),
@@ -224,28 +221,28 @@ fn main() {
         // Optional headless extraction for automated verification: `Setup.exe --extract-to <dir>`
         if let Some(pos) = args.iter().position(|a| a == "--extract-to") {
             attach_parent_console();
-            if let Some(target_dir) = args.get(pos + 1) {
-                match extract_package_files_with_context(
-                    &current_exe,
-                    &manifest,
-                    Path::new(target_dir),
-                    true,
-                    None,
-                    Some(footer),
-                    Vec::new(),
-                ) {
-                    Ok(files) => {
-                        println!(
-                            "[OK] Extracted {} files to {}",
-                            files.len(),
-                            target_dir
-                        );
-                        std::process::exit(0);
-                    }
-                    Err(e) => {
-                        eprintln!("[ERROR] {}", e);
-                        std::process::exit(1);
-                    }
+            let Some(target_dir) = args.get(pos + 1).filter(|s| !s.trim().is_empty()) else {
+                eprintln!(
+                    "[ERROR] `--extract-to` 缺少目标目录参数。\n用法: Setup.exe --extract-to <dir>"
+                );
+                std::process::exit(1);
+            };
+            match extract_package_files_with_context(
+                &current_exe,
+                &manifest,
+                Path::new(target_dir),
+                true,
+                None,
+                Some(footer),
+                Vec::new(),
+            ) {
+                Ok(files) => {
+                    println!("[OK] Extracted {} files to {}", files.len(), target_dir);
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] {}", e);
+                    std::process::exit(1);
                 }
             }
         }

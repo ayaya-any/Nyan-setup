@@ -371,7 +371,8 @@ pub fn build_material_icon_geometry(
         if in_figure {
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
         }
-        sink.Close().map_err(|e| format!("Sink.Close 失败: {}", e))?;
+        sink.Close()
+            .map_err(|e| format!("Sink.Close 失败: {}", e))?;
         Ok(path)
     }
 }
@@ -446,11 +447,7 @@ impl D2DRenderer {
 
     /// Lazily create (and cache) a Direct2D bitmap for the given frame size of `resources/app.ico`.
     fn app_icon_bitmap(&self, size: u32) -> Option<(ID2D1Bitmap, f32)> {
-        if let Some((_, bmp, scale)) = self
-            .icon_cache
-            .borrow()
-            .iter()
-            .find(|(s, _, _)| *s == size)
+        if let Some((_, bmp, scale)) = self.icon_cache.borrow().iter().find(|(s, _, _)| *s == size)
         {
             return Some((bmp.clone(), *scale));
         }

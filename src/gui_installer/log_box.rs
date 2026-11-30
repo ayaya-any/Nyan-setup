@@ -104,12 +104,7 @@ impl InstallerWindowState {
         let (h_track, h_thumb) = if need_h && max_scroll_x > 0.0 {
             let track_w =
                 (log_box.w - 20.0 - if need_v { scrollbar_reserve } else { 0.0 }).max(32.0);
-            let track = RectF::new(
-                log_box.x + 10.0,
-                log_box.y + log_box.h - 13.0,
-                track_w,
-                7.0,
-            );
+            let track = RectF::new(log_box.x + 10.0, log_box.y + log_box.h - 13.0, track_w, 7.0);
             let thumb_w = ((avail_w / content_w.max(1.0)) * track.w).clamp(28.0, track.w);
             let max_travel = (track.w - thumb_w).max(0.0);
             let thumb_x = track.x + (scroll_x / max_scroll_x) * max_travel;
@@ -122,12 +117,7 @@ impl InstallerWindowState {
         let (v_track, v_thumb) = if need_v && max_scroll_y > 0.0 {
             let track_h =
                 (log_box.h - 16.0 - if need_h { scrollbar_reserve } else { 0.0 }).max(32.0);
-            let track = RectF::new(
-                log_box.x + log_box.w - 13.0,
-                log_box.y + 8.0,
-                7.0,
-                track_h,
-            );
+            let track = RectF::new(log_box.x + log_box.w - 13.0, log_box.y + 8.0, 7.0, track_h);
             let thumb_h = ((avail_h / content_h.max(1.0)) * track.h).clamp(28.0, track.h);
             let max_travel = (track.h - thumb_h).max(0.0);
             let thumb_y = track.y + (scroll_y / max_scroll_y) * max_travel;

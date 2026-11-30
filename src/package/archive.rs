@@ -424,8 +424,7 @@ pub fn build_installer_package(
                 let bcj_filtered =
                     candidate_bcj && should_apply_x86_bcj(&rel_path, &header_probe[..probe_len]);
                 let (uncompressed_size, crc32) = if bcj_filtered {
-                    let mut raw_data =
-                        Vec::with_capacity((file_size_hint as usize).max(probe_len));
+                    let mut raw_data = Vec::with_capacity((file_size_hint as usize).max(probe_len));
                     raw_data.extend_from_slice(&header_probe[..probe_len]);
                     src_file
                         .read_to_end(&mut raw_data)

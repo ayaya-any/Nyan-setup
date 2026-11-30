@@ -94,7 +94,10 @@ fn test_register_and_remove_uninstall() {
         let _ = RegCloseKey(h_parent);
     }
 
-    println!("Open child key after remove_uninstall_entry: {:?}", open_child);
+    println!(
+        "Open child key after remove_uninstall_entry: {:?}",
+        open_child
+    );
     assert!(open_child.is_err(), "Key still exists in registry!");
 }
 
@@ -148,13 +151,22 @@ fn test_deep_registry_cleanup() {
     }
 
     // 3. Create dummy MuiCache value
-    let mui_path_w = to_wide("Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache");
+    let mui_path_w =
+        to_wide("Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache");
     let fake_val_name = format!("{}\\app.exe.FriendlyAppName", temp_dir.to_string_lossy());
     let fake_val_w = to_wide(&fake_val_name);
     let fake_val_data = to_wide("DeepCleanApp");
     unsafe {
         let mut h_mui = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(mui_path_w.as_ptr()), 0, KEY_WRITE, &mut h_mui).is_ok() {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(mui_path_w.as_ptr()),
+            0,
+            KEY_WRITE,
+            &mut h_mui,
+        )
+        .is_ok()
+        {
             let _ = RegSetValueExW(
                 h_mui,
                 PCWSTR(fake_val_w.as_ptr()),
@@ -254,15 +266,17 @@ fn test_deep_registry_cleanup() {
     // Verify MuiCache fake value is gone
     unsafe {
         let mut h_mui = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(mui_path_w.as_ptr()), 0, KEY_READ, &mut h_mui).is_ok() {
-            let query_res = RegQueryValueExW(
-                h_mui,
-                PCWSTR(fake_val_w.as_ptr()),
-                None,
-                None,
-                None,
-                None,
-            );
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(mui_path_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut h_mui,
+        )
+        .is_ok()
+        {
+            let query_res =
+                RegQueryValueExW(h_mui, PCWSTR(fake_val_w.as_ptr()), None, None, None, None);
             let _ = RegCloseKey(h_mui);
             assert!(query_res.is_err(), "MuiCache entry should be deleted!");
         }
@@ -281,7 +295,10 @@ fn test_deep_registry_cleanup() {
         if query_res.is_ok() {
             let _ = RegCloseKey(h_tile_check);
         }
-        assert!(query_res.is_err(), "TileProperties app.exe entry should be deleted!");
+        assert!(
+            query_res.is_err(),
+            "TileProperties app.exe entry should be deleted!"
+        );
 
         let mut h_dir_check = HKEY::default();
         let query_dir_res = RegOpenKeyExW(
@@ -294,16 +311,18 @@ fn test_deep_registry_cleanup() {
         if query_dir_res.is_ok() {
             let _ = RegCloseKey(h_dir_check);
         }
-        assert!(query_dir_res.is_err(), "TileProperties app directory entry should be deleted!");
+        assert!(
+            query_dir_res.is_err(),
+            "TileProperties app directory entry should be deleted!"
+        );
     }
 }
 
 #[test]
 fn test_tileproperties_exact_user_path_cleaned() {
-    let fake_dir = std::env::temp_dir().join(format!(
-        "NyanTileCleanTest_{}",
-        unsafe { GetCurrentProcessId() }
-    ));
+    let fake_dir = std::env::temp_dir().join(format!("NyanTileCleanTest_{}", unsafe {
+        GetCurrentProcessId()
+    }));
     let install_dir = fake_dir.to_string_lossy().replace('/', "\\");
     let (tile_dir, tile_path) = if let Some(colon_pos) = install_dir.find(':') {
         let drive = &install_dir[..colon_pos + 1];
@@ -396,7 +415,10 @@ fn test_tileproperties_exact_user_path_cleaned() {
         if res_exe.is_ok() {
             let _ = RegCloseKey(h_check);
         }
-        assert!(res_exe.is_err(), "TileProperties NyanApp.exe key must be deleted!");
+        assert!(
+            res_exe.is_err(),
+            "TileProperties NyanApp.exe key must be deleted!"
+        );
 
         let mut h_dir_check = HKEY::default();
         let res_dir = RegOpenKeyExW(
@@ -409,7 +431,10 @@ fn test_tileproperties_exact_user_path_cleaned() {
         if res_dir.is_ok() {
             let _ = RegCloseKey(h_dir_check);
         }
-        assert!(res_dir.is_err(), "TileProperties Nyan Studio App folder key must be deleted!");
+        assert!(
+            res_dir.is_err(),
+            "TileProperties Nyan Studio App folder key must be deleted!"
+        );
     }
 }
 
@@ -418,14 +443,22 @@ fn test_safe_application_folder_guards() {
     assert!(!is_safe_application_folder(Path::new("C:\\")));
     assert!(!is_safe_application_folder(Path::new("C:\\Windows")));
     assert!(!is_safe_application_folder(Path::new("D:\\Windows")));
-    assert!(!is_safe_application_folder(Path::new("C:\\Windows\\System32")));
-    assert!(!is_safe_application_folder(Path::new("D:\\Windows\\System32")));
+    assert!(!is_safe_application_folder(Path::new(
+        "C:\\Windows\\System32"
+    )));
+    assert!(!is_safe_application_folder(Path::new(
+        "D:\\Windows\\System32"
+    )));
     assert!(!is_safe_application_folder(Path::new("C:\\Program Files")));
     assert!(!is_safe_application_folder(Path::new("D:\\Program Files")));
-    assert!(!is_safe_application_folder(Path::new("C:\\Program Files (x86)")));
+    assert!(!is_safe_application_folder(Path::new(
+        "C:\\Program Files (x86)"
+    )));
     assert!(!is_safe_application_folder(Path::new("C:\\Users")));
     assert!(!is_safe_application_folder(Path::new("C:\\Games")));
-    assert!(!is_safe_application_folder(Path::new(r"C:\Users\admin\..\Windows")));
+    assert!(!is_safe_application_folder(Path::new(
+        r"C:\Users\admin\..\Windows"
+    )));
     assert!(!is_safe_application_folder(Path::new(r"relative\dir\app")));
 
     if let Ok(userprofile) = std::env::var("USERPROFILE") {
@@ -435,11 +468,17 @@ fn test_safe_application_folder_guards() {
         assert!(!is_safe_application_folder(&up.join("Documents")));
         assert!(!is_safe_application_folder(&up.join("Downloads")));
         assert!(!is_safe_application_folder(&up.join("AppData\\Local")));
-        assert!(!is_safe_application_folder(&up.join("AppData\\Local\\Programs")));
-        assert!(is_safe_application_folder(&up.join("AppData\\Local\\Programs\\Nyan Studio App")));
+        assert!(!is_safe_application_folder(
+            &up.join("AppData\\Local\\Programs")
+        ));
+        assert!(is_safe_application_folder(
+            &up.join("AppData\\Local\\Programs\\Nyan Studio App")
+        ));
     }
 
-    assert!(is_safe_application_folder(Path::new(r"C:\Program Files\Nyan Studio App")));
+    assert!(is_safe_application_folder(Path::new(
+        r"C:\Program Files\Nyan Studio App"
+    )));
     assert!(is_safe_application_folder(Path::new(r"D:\Tools\MyApp")));
 }
 
@@ -473,14 +512,18 @@ fn test_clean_empty_subdirectories() {
     assert!(nested.exists());
 
     clean_empty_subdirectories(&temp_dir);
-    assert!(!temp_dir.join("level1").exists(), "Empty subdirectories should be pruned!");
+    assert!(
+        !temp_dir.join("level1").exists(),
+        "Empty subdirectories should be pruned!"
+    );
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
 
 #[test]
 fn test_audio_policy_config_cleanup() {
-    let base_path = "Software\\Microsoft\\Internet Explorer\\LowRegistry\\Audio\\PolicyConfig\\PropertyStore";
+    let base_path =
+        "Software\\Microsoft\\Internet Explorer\\LowRegistry\\Audio\\PolicyConfig\\PropertyStore";
     let fake_key_name = "test_nyan_audio_sub_mock";
     let fake_key_full = format!("{}\\{}", base_path, fake_key_name);
     let mut reg_guard = RegKeyCleanupGuard::new();
@@ -502,7 +545,8 @@ fn test_audio_policy_config_cleanup() {
         );
         assert!(res.is_ok());
 
-        let val_data = to_wide(r"|\Device\HarddiskVolume1\MockNyanAudioApp\MockAudio.exe%b{00000000}");
+        let val_data =
+            to_wide(r"|\Device\HarddiskVolume1\MockNyanAudioApp\MockAudio.exe%b{00000000}");
         let _ = RegSetValueExW(
             h_sub,
             PCWSTR::null(),
@@ -516,10 +560,7 @@ fn test_audio_policy_config_cleanup() {
         let _ = RegCloseKey(h_sub);
     }
 
-    let cleaned = clean_audio_policy_config(
-        r"mocknyanaudioapp",
-        &["mockaudio.exe".to_string()],
-    );
+    let cleaned = clean_audio_policy_config(r"mocknyanaudioapp", &["mockaudio.exe".to_string()]);
     assert!(cleaned >= 1, "Audio policy key should be cleaned!");
 
     unsafe {
@@ -541,7 +582,10 @@ fn test_audio_policy_config_cleanup() {
 #[test]
 fn test_compare_version_or_number() {
     use std::cmp::Ordering;
-    assert_eq!(compare_version_or_number("14.38.0.0", "14.38"), Ordering::Equal);
+    assert_eq!(
+        compare_version_or_number("14.38.0.0", "14.38"),
+        Ordering::Equal
+    );
     assert_eq!(
         compare_version_or_number("14.40.33810.0", "14.38.33135.0"),
         Ordering::Greater
@@ -681,10 +725,9 @@ fn test_evaluate_prereq_registry_condition() {
 
 #[test]
 fn test_process_conflict_detection_no_false_positive_and_restart_manager_lock() {
-    let temp_root = std::env::temp_dir().join(format!(
-        "nyan_proc_lock_test_{}",
-        unsafe { GetCurrentProcessId() }
-    ));
+    let temp_root = std::env::temp_dir().join(format!("nyan_proc_lock_test_{}", unsafe {
+        GetCurrentProcessId()
+    }));
     let _ = fs::remove_dir_all(&temp_root);
 
     // 1. Fresh install directory (does not exist yet): must NEVER false-match running system processes by basename
@@ -727,8 +770,7 @@ fn test_process_conflict_detection_no_false_positive_and_restart_manager_lock() 
             is_file_locked(&dummy_dll),
             "Exclusively opened DLL/file must be detected as locked"
         );
-        let rm_procs =
-            query_restart_manager_locking_processes(std::slice::from_ref(&dummy_dll), 0);
+        let rm_procs = query_restart_manager_locking_processes(std::slice::from_ref(&dummy_dll), 0);
         let our_pid = unsafe { GetCurrentProcessId() };
         assert!(
             rm_procs.iter().any(|(pid, _)| *pid == our_pid),
@@ -783,10 +825,9 @@ fn test_service_discovery_and_image_path_matching() {
     ));
 
     // Create a mock Services registry tree under HKCU to verify `scan_services_in_registry_key`
-    let mock_services_base = format!(
-        "Software\\NyanSetupMockServices_{}",
-        unsafe { GetCurrentProcessId() }
-    );
+    let mock_services_base = format!("Software\\NyanSetupMockServices_{}", unsafe {
+        GetCurrentProcessId()
+    });
     let mut reg_guard = RegKeyCleanupGuard::new();
     reg_guard.track(mock_services_base.clone());
     let app_install_dir = Path::new(r"C:\Program Files\Nyan Studio App");
@@ -897,11 +938,8 @@ fn test_service_discovery_and_image_path_matching() {
         None,
     );
 
-    let found_svcs = scan_services_in_registry_key(
-        HKEY_CURRENT_USER,
-        &mock_services_base,
-        app_install_dir,
-    );
+    let found_svcs =
+        scan_services_in_registry_key(HKEY_CURRENT_USER, &mock_services_base, app_install_dir);
     assert!(
         found_svcs.contains(&"NyanMainSvc".to_string()),
         "Should detect direct Win32 service in install_dir: {:?}",
@@ -939,4 +977,313 @@ fn test_service_discovery_and_image_path_matching() {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(base_w.as_ptr()));
         let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(base_w.as_ptr()));
     }
+}
+
+#[test]
+fn test_audio_policy_config_with_drive_letter_device_volume_path() {
+    let base_path =
+        "Software\\Microsoft\\Internet Explorer\\LowRegistry\\Audio\\PolicyConfig\\PropertyStore";
+    let pid = unsafe { GetCurrentProcessId() };
+    let key_match = format!("test_nyan_audio_drv_match_{}", pid);
+    let key_sibling = format!("test_nyan_audio_drv_sibling_{}", pid);
+    let full_match = format!("{}\\{}", base_path, key_match);
+    let full_sibling = format!("{}\\{}", base_path, key_sibling);
+
+    let mut reg_guard = RegKeyCleanupGuard::new();
+    reg_guard.track(full_match.clone());
+    reg_guard.track(full_sibling.clone());
+
+    let create_entry = |full_key: &str, value_str: &str| {
+        let key_w = to_wide(full_key);
+        let val_w = to_wide(value_str);
+        unsafe {
+            let mut h_sub = HKEY::default();
+            let res = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(key_w.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut h_sub,
+                None,
+            );
+            assert!(res.is_ok());
+            let _ = RegSetValueExW(
+                h_sub,
+                PCWSTR::null(),
+                0,
+                REG_SZ,
+                Some(std::slice::from_raw_parts(
+                    val_w.as_ptr() as *const u8,
+                    val_w.len() * 2,
+                )),
+            );
+            let _ = RegCloseKey(h_sub);
+        }
+    };
+
+    create_entry(
+        &full_match,
+        r"{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}|\Device\HarddiskVolume3\Users\admin\AppData\Local\Programs\NyanAudioDrvApp\AudioApp.exe%b{00000000}",
+    );
+    create_entry(
+        &full_sibling,
+        r"{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}|\Device\HarddiskVolume3\Users\admin\AppData\Local\Programs\NyanAudioDrvAppOther\AudioApp.exe%b{00000000}",
+    );
+
+    let cleaned = clean_audio_policy_config(
+        r"c:\users\admin\appdata\local\programs\nyanaudiodrvapp",
+        &["audioapp.exe".to_string()],
+    );
+    assert_eq!(
+        cleaned, 1,
+        "Exact drive-stripped device volume path must match once"
+    );
+
+    let key_exists = |full_key: &str| {
+        let key_w = to_wide(full_key);
+        unsafe {
+            let mut h = HKEY::default();
+            let ok = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(key_w.as_ptr()),
+                0,
+                KEY_READ,
+                &mut h,
+            )
+            .is_ok();
+            if ok {
+                let _ = RegCloseKey(h);
+            }
+            ok
+        }
+    };
+
+    assert!(
+        !key_exists(&full_match),
+        "Matching Audio Policy key must be deleted"
+    );
+    assert!(
+        key_exists(&full_sibling),
+        "Sibling prefix directory Audio Policy key must NOT be deleted"
+    );
+}
+
+#[test]
+fn test_protected_process_shared_service_and_nssm_app_parameters() {
+    assert!(process::is_protected_system_process("explorer.exe"));
+    assert!(process::is_protected_system_process(
+        r"C:\Windows\System32\svchost.exe"
+    ));
+    assert!(process::is_protected_system_process(
+        "svchost.exe [服务: Winmgmt]"
+    ));
+    assert!(process::is_protected_system_process("csrss.exe"));
+    assert!(process::is_protected_system_process("dwm.exe"));
+    assert!(process::is_protected_system_process(
+        "custom.exe [系统关键进程]"
+    ));
+    assert!(process::is_protected_system_process(
+        "shell.exe [Windows Explorer]"
+    ));
+    assert!(!process::is_protected_system_process("NyanApp.exe"));
+    assert!(!process::is_protected_system_process(
+        r"C:\Program Files\Nyan Studio App\worker.exe"
+    ));
+
+    // Only dedicated own-process services (0x10) may be force-killed on stop timeout
+    assert!(service::is_killable_own_process_service(0x10));
+    assert!(!service::is_killable_own_process_service(0x20));
+    assert!(!service::is_killable_own_process_service(0x30));
+    assert!(!service::is_killable_own_process_service(0x00));
+
+    // NSSM Parameters\AppParameters with leading flags must match install_dir with boundary safety
+    let dir_norm = r"c:\program files\nyan studio app";
+    assert!(service::service_parameters_match_install_dir(
+        r#"--config "C:\Program Files\Nyan Studio App\config.toml" worker.py"#,
+        dir_norm
+    ));
+    assert!(!service::service_parameters_match_install_dir(
+        r#"--config "C:\Program Files\Nyan Studio App Other\config.toml""#,
+        dir_norm
+    ));
+
+    // Verify scan_services_in_registry_key discovers NSSM service matched only via Parameters\AppParameters
+    let mock_base = format!("Software\\NyanSetupMockNssmParams_{}", unsafe {
+        GetCurrentProcessId()
+    });
+    let mut reg_guard = RegKeyCleanupGuard::new();
+    reg_guard.track(mock_base.clone());
+
+    let svc_key = format!("{}\\NyanPythonNssmSvc", mock_base);
+    let param_key = format!("{}\\Parameters", svc_key);
+    unsafe {
+        let mut h_svc = HKEY::default();
+        let svc_w = to_wide(&svc_key);
+        assert!(RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(svc_w.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut h_svc,
+            None,
+        )
+        .is_ok());
+        let type_w = to_wide("Type");
+        let _ = RegSetValueExW(
+            h_svc,
+            PCWSTR(type_w.as_ptr()),
+            0,
+            REG_DWORD,
+            Some(&0x10u32.to_le_bytes()),
+        );
+        let img_w = to_wide("ImagePath");
+        let img_val = to_wide(r"C:\Tools\nssm.exe");
+        let _ = RegSetValueExW(
+            h_svc,
+            PCWSTR(img_w.as_ptr()),
+            0,
+            REG_SZ,
+            Some(std::slice::from_raw_parts(
+                img_val.as_ptr() as *const u8,
+                img_val.len() * 2,
+            )),
+        );
+        let _ = RegCloseKey(h_svc);
+
+        let mut h_param = HKEY::default();
+        let param_w = to_wide(&param_key);
+        assert!(RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(param_w.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut h_param,
+            None,
+        )
+        .is_ok());
+        let app_w = to_wide("Application");
+        let app_val = to_wide(r"C:\Python311\python.exe");
+        let _ = RegSetValueExW(
+            h_param,
+            PCWSTR(app_w.as_ptr()),
+            0,
+            REG_SZ,
+            Some(std::slice::from_raw_parts(
+                app_val.as_ptr() as *const u8,
+                app_val.len() * 2,
+            )),
+        );
+        let args_w = to_wide("AppParameters");
+        let args_val = to_wide(r#"-u "C:\Program Files\Nyan Studio App\server.py""#);
+        let _ = RegSetValueExW(
+            h_param,
+            PCWSTR(args_w.as_ptr()),
+            0,
+            REG_SZ,
+            Some(std::slice::from_raw_parts(
+                args_val.as_ptr() as *const u8,
+                args_val.len() * 2,
+            )),
+        );
+        let _ = RegCloseKey(h_param);
+    }
+
+    let found = scan_services_in_registry_key(
+        HKEY_CURRENT_USER,
+        &mock_base,
+        Path::new(r"C:\Program Files\Nyan Studio App"),
+    );
+    assert!(
+        found.contains(&"NyanPythonNssmSvc".to_string()),
+        "NSSM service referencing install_dir in AppParameters must be discovered: {:?}",
+        found
+    );
+}
+
+#[test]
+fn test_self_delete_cmd_args_and_uninstall_traversal_guard() {
+    // 1. Safe app folder produces parenthesized FOR loop followed by single rmdir
+    let cmd_ok = uninstall::build_self_delete_cmd_args(
+        Path::new(r"D:\Tools\MyApp\unins000.exe"),
+        Path::new(r"D:\Tools\MyApp"),
+    )
+    .expect("safe paths must build cmd args");
+    assert!(cmd_ok.starts_with("/V:OFF /C (for /L %i in (1,1,10) do @("));
+    assert!(cmd_ok.ends_with(r#")) & rmdir "D:\Tools\MyApp" 2>nul"#));
+
+    // 2. Unsafe root dir omits rmdir completely
+    let cmd_unsafe_dir = uninstall::build_self_delete_cmd_args(
+        Path::new(r"C:\Windows\unins000.exe"),
+        Path::new(r"C:\Windows"),
+    )
+    .expect("file deletion without rmdir");
+    assert!(!cmd_unsafe_dir.contains("rmdir"));
+
+    // 3. Paths containing `%` or `"` are rejected to avoid cmd.exe env expansion / quote breaking
+    assert!(uninstall::build_self_delete_cmd_args(
+        Path::new(r"D:\Tools\100%App\unins000.exe"),
+        Path::new(r"D:\Tools\100%App"),
+    )
+    .is_none());
+    assert!(uninstall::build_self_delete_cmd_args(
+        Path::new("D:\\Tools\\Bad\"App\\unins000.exe"),
+        Path::new("D:\\Tools\\Bad\"App"),
+    )
+    .is_none());
+
+    // 4. execute_uninstall_steps must reject path traversal entries in unins000.dat
+    let temp_root = std::env::temp_dir().join(format!("nyan_unins_trav_test_{}", unsafe {
+        GetCurrentProcessId()
+    }));
+    let _ = fs::remove_dir_all(&temp_root);
+    let install_dir = temp_root.join("AppDir");
+    fs::create_dir_all(&install_dir).unwrap();
+    let outside_secret = temp_root.join("keep_me.txt");
+    let inside_file = install_dir.join("app.txt");
+    fs::write(&outside_secret, b"do not delete").unwrap();
+    fs::write(&inside_file, b"delete me").unwrap();
+
+    let receipt = UninstallReceipt {
+        app_id: String::new(),
+        app_name: String::new(),
+        app_version: "1.0.0".to_string(),
+        publisher: String::new(),
+        install_dir: install_dir.to_string_lossy().to_string(),
+        installed_files: vec![
+            "app.txt".to_string(),
+            "..\\keep_me.txt".to_string(),
+            outside_secret.to_string_lossy().to_string(),
+        ],
+        desktop_shortcut: Some(outside_secret.to_string_lossy().to_string()),
+        start_menu_shortcut: None,
+        registry_key_created: false,
+        services: Vec::new(),
+    };
+
+    let logs = execute_uninstall_steps(&receipt);
+    assert!(
+        outside_secret.exists(),
+        "Traversal/non-lnk paths in UninstallReceipt must NEVER delete outside files!"
+    );
+    assert!(
+        !inside_file.exists(),
+        "Valid installed file must be deleted"
+    );
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("已跳过不安全的卸载清单路径")),
+        "Should log skipped unsafe receipt entry: {:?}",
+        logs
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
 }
