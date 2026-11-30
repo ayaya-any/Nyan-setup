@@ -129,7 +129,7 @@ cargo run --release -- build-demo
 ```text
 Nyan-setup/
 ├── .cargo/               # 编译器静态链接配置 (+crt-static)
-├── .github/workflows/    # GitHub Actions CI（格式/Clippy/测试）与 Tag 自动发版工作流
+├── .github/workflows/    # GitHub Actions Tag 自动发版工作流（含 Clippy 与测试）
 ├── docs/                 # 详细打包与命令行配置操作指南
 ├── resources/            # 原创 Q 版赛璐璐应用图标与 PE 资源脚本
 │   ├── app.ico           # Windows 多分辨率图标（16/24/32/48/64/128 DIB + 256 PNG）
